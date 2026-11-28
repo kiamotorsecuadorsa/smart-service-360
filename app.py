@@ -390,17 +390,56 @@ def recuperar_clave():
 # ---------------------------------------------------------------------------
 # Páginas
 # ---------------------------------------------------------------------------
-def encabezado(titulo: str, volver=True):
-    izq, der = st.columns([4, 1])
-    with izq:
-        st.markdown(f'<div class="marca"><h1>{titulo}</h1><p>Smart Service 360° · '
-                    f'{st.session_state.user["nombre"]} ({st.session_state.user["rol"]})</p></div>',
-                    unsafe_allow_html=True)
-    with der:
-        st.write("")
-        if volver and st.button("⬅ Inicio", use_container_width=True):
+def menu_lateral():
+    """Barra lateral con los módulos; solo se muestra dentro de un módulo."""
+    st.markdown(
+        f"""<style>
+        [data-testid="stSidebar"] {{ background: {NAVY}; }}
+        [data-testid="stSidebar"] * {{ color: #e8eef4; }}
+        [data-testid="stSidebar"] .stButton button {{ background: transparent; border: none; justify-content: flex-start;
+            text-align: left; padding: .55rem .8rem; border-radius: 10px; font-size: 1rem; }}
+        [data-testid="stSidebar"] .stButton button:hover {{ background: rgba(255,255,255,.08); }}
+        [data-testid="stSidebar"] .stButton button[kind="primary"] {{ background: rgba(255,255,255,.14) !important;
+            border: none !important; font-weight: 700; }}
+        .sb-sec {{ color: #8fa0b1 !important; font-size: .78rem; letter-spacing: 1.5px; margin: 14px 0 4px 8px; }}
+        .sb-user {{ color: #8fa0b1 !important; font-size: .85rem; margin: 6px 0 0 8px; }}
+        </style>""",
+        unsafe_allow_html=True,
+    )
+    u = st.session_state.user
+    actual = st.session_state.get("pagina", "inicio")
+    with st.sidebar:
+        st.markdown(f'{logo_html(34)}<div style="font-weight:800;font-size:1.25rem;margin:-6px 0 0 2px">'
+                    f'Smart Service <span style="color:{NARANJA}">360°</span></div>'
+                    f'<div class="sb-user">{u["nombre"]} · {u["rol"]}</div>', unsafe_allow_html=True)
+        st.markdown('<div class="sb-sec">MENÚ</div>', unsafe_allow_html=True)
+        if st.button("🏠  Inicio", use_container_width=True, key="sb_inicio"):
             st.session_state.pagina = "inicio"
             st.rerun()
+        st.markdown('<div class="sb-sec">MÓDULOS</div>', unsafe_allow_html=True)
+        for m in MODULOS:
+            if u["rol"] in m["roles"]:
+                if st.button(f"{m['icono']}  {m['nombre']}", use_container_width=True, key=f"sb_{m['id']}",
+                             type="primary" if m["id"] == actual else "secondary"):
+                    st.session_state.pagina = m["id"]
+                    st.rerun()
+        st.markdown('<div class="sb-sec">SESIÓN</div>', unsafe_allow_html=True)
+        if st.button("↩  Cerrar sesión", use_container_width=True, key="sb_salir"):
+            st.session_state.clear()
+            st.rerun()
+
+
+def encabezado(titulo: str, volver=True):
+    if volver:
+        menu_lateral()
+        st.markdown(f'<div class="marca"><h1>{titulo}</h1></div>', unsafe_allow_html=True)
+        return
+    izq, der = st.columns([4, 1])
+    with izq:
+        st.markdown(f'<div class="marca"><h1>{titulo}</h1><p>{st.session_state.user["nombre"]} '
+                    f'({st.session_state.user["rol"]})</p></div>', unsafe_allow_html=True)
+    with der:
+        st.write("")
         if st.button("Cerrar sesión", use_container_width=True):
             st.session_state.clear()
             st.rerun()
@@ -516,11 +555,610 @@ def pagina_usuarios():
 
 
 # ---------------------------------------------------------------------------
+# Módulo: Planes de mantenimiento
+# ---------------------------------------------------------------------------
+import io
+import re
+from collections import defaultdict
+from copy import copy
+
+KMS = [5 * i for i in range(1, 41)]                      # en miles: 5, 10, ... 200
+KCOLS = [f"k{k}" for k in KMS]
+COLS_PARTES = ["codigo", "catalogo", "descripcion", "pvp", "pvc", "nombre_sap"]
+COLS_PLANES = ["codigo_plan", "descripcion", "modelo", "codigo_tempario", "nombre_tempario", "vigencia"]
+COLS_RECETAS = ["codigo_plan", "item", "cantidad", "reembolso", "es_insumo", "tipo_bodega", "tiempo_mo",
+                "vigencia"] + KCOLS
+PLANTILLA_RECETAS = BASE / "plantilla_recetas.xlsx"
+PLANTILLA_TEMPARIO = BASE / "plantilla_tempario.xlsx"
+HOJAS_PM = ["PM_Partes", "PM_Planes", "PM_Recetas", "PM_Param", "PM_Historial"]
+
+
+def km_codigo(k: int) -> str:
+    """5 -> 00000E05 · 10 -> 00001E00 · 105 -> 00000E105 (formato del ERP)."""
+    return f"{k // 10:05d}E00" if k % 10 == 0 else f"00000E{k:02d}"
+
+
+def km_txt(k: int) -> str:
+    return f"{k * 1000:,}".replace(",", ".") + " km"
+
+
+def a_num(v, defecto=0.0):
+    if v is None or (isinstance(v, float) and pd.isna(v)):
+        return defecto
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = str(v).strip().replace("$", "")
+    if not s or s == "-":
+        return defecto
+    if "," in s and "." not in s:
+        s = s.replace(",", ".")
+    try:
+        return float(s)
+    except ValueError:
+        return defecto
+
+
+# ---------- lectura / escritura ----------
+def leer_varias(hojas: list) -> dict:
+    if not usa_google():
+        return {h: leer_tabla(h) for h in hojas}
+    datos = _google({"action": "read", "sheets": hojas})["data"]
+    out = {}
+    for h in hojas:
+        filas = datos.get(h) or []
+        out[h] = pd.DataFrame(filas[1:], columns=filas[0]).astype(str) if filas else pd.DataFrame()
+    return out
+
+
+@st.cache_data(ttl=300, show_spinner="Cargando planes…")
+def pm_datos() -> dict:
+    d = leer_varias(HOJAS_PM)
+    partes = d["PM_Partes"].reindex(columns=COLS_PARTES).fillna("")
+    for c in ["pvp", "pvc"]:
+        partes[c] = partes[c].map(a_num)
+    planes = d["PM_Planes"].reindex(columns=COLS_PLANES).fillna("")
+    rec = d["PM_Recetas"].reindex(columns=COLS_RECETAS).fillna("")
+    for c in ["cantidad", "tiempo_mo"]:
+        rec[c] = rec[c].map(a_num)
+    param = {"hora_pvp": 39.0, "hora_pvc": 39.0}
+    if not d["PM_Param"].empty:
+        for _, r in d["PM_Param"].iterrows():
+            param[r.iloc[0]] = a_num(r.iloc[1], param.get(r.iloc[0], 0))
+    return {"partes": partes, "planes": planes, "recetas": rec, "param": param}
+
+
+def registrar(accion: str):
+    try:
+        hist = leer_tabla("PM_Historial")
+        nuevo = pd.DataFrame([{"fecha": ahora(), "usuario": st.session_state.user["usuario"], "accion": accion}])
+        guardar_tabla("PM_Historial", pd.concat([hist, nuevo], ignore_index=True).tail(2000))
+    except Exception:
+        pass
+
+
+def pm_guardar(hoja: str, df: pd.DataFrame, accion: str):
+    guardar_tabla(hoja, df)
+    registrar(accion)
+    pm_datos.clear()
+
+
+# ---------- importación del Tablero de Precios ----------
+def _columnas_tempario():
+    """(código, nombre, n.º de columna) de la plantilla del Tempario."""
+    import openpyxl
+    ws = openpyxl.load_workbook(PLANTILLA_TEMPARIO).worksheets[0]
+    return [(str(ws.cell(1, c).value), str(ws.cell(2, c).value), c) for c in range(5, ws.max_column + 1)
+            if ws.cell(1, c).value]
+
+
+def _norm(s):
+    return re.sub(r"\s+", " ", str(s).lower().replace("picnato", "picanto")).strip()
+
+
+def asignar_tempario(descripcion: str, codigo_plan: str, cols):
+    """Busca la columna del Tempario que corresponde a una versión; si no existe, propone una nueva."""
+    d = _norm(descripcion)
+    mejor = None
+    for cod, nom, _ in cols:
+        n = _norm(nom)
+        if cod.upper().startswith("NQ5") and " " in cod:            # Sportage NQ5 MT / AT / AT 4x4
+            if "hev" in d or not d.startswith("sportage nq5"):
+                continue
+            tr = "mt" if " mt" in d else ("at 4x4" if "4x4" in d else "at")
+            if cod.lower() == "nq5 " + tr:
+                return cod, nom
+            continue
+        if d.startswith(n) and (mejor is None or len(n) > len(_norm(mejor[1]))):
+            mejor = (cod, nom)
+    if mejor:
+        return mejor
+    m = re.match(r"^(.*?)(GSL|DSL|HEV|EV)\d", codigo_plan)
+    base = m.group(1) if m else codigo_plan[:4]
+    cod = base + (m.group(2) if m and m.group(2) in ("HEV", "EV") else "")
+    nom = re.split(r"\s\d", descripcion)[0].strip()
+    return cod.strip(), nom
+
+
+def importar_tablero(archivo):
+    import openpyxl
+    wb = openpyxl.load_workbook(archivo, data_only=True)
+    alertas = []
+    hoja_m = next((n for n in wb.sheetnames if n.lower().startswith("maestro de partes")), None)
+    if "Repuestos" not in wb.sheetnames or not hoja_m:
+        raise ValueError("El archivo debe tener las hojas «Repuestos» y «Maestro de partes…».")
+
+    # Maestro de partes
+    ws = wb[hoja_m]
+    partes, basura, vistos = [], 0, set()
+    for r in range(2, ws.max_row + 1):
+        cod = ws.cell(r, 1).value
+        pvp_raw, pvc_raw = ws.cell(r, 4).value, ws.cell(r, 5).value
+        if not cod:
+            continue
+        cod = str(cod).strip()
+        if "_" not in cod and pvp_raw is None and pvc_raw is None:
+            basura += 1
+            continue
+        if cod in vistos:
+            alertas.append(f"Código repetido en el maestro (se tomó el primero): {cod}")
+            continue
+        vistos.add(cod)
+        for nombre, raw in [("PVP", pvp_raw), ("PVC", pvc_raw)]:
+            if isinstance(raw, str):
+                alertas.append(f"{nombre} escrito como texto en {cod}: «{raw}» (se leyó como {a_num(raw)})")
+        pvp, pvc = a_num(pvp_raw), a_num(pvc_raw)
+        if pvc > pvp:
+            alertas.append(f"PVC mayor que PVP en {cod}: PVP {pvp} · PVC {pvc}")
+        elif pvp and pvc == pvp:
+            alertas.append(f"PVC igual al PVP en {cod}: {pvp}")
+        partes.append({"codigo": cod, "catalogo": ws.cell(r, 2).value or cod.split("_")[0],
+                       "descripcion": ws.cell(r, 3).value or "", "pvp": pvp, "pvc": pvc,
+                       "nombre_sap": ws.cell(r, 6).value or ""})
+    if basura:
+        alertas.append(f"Se omitieron {basura} filas del maestro sin código ni precio.")
+
+    # Recetas (hoja Repuestos)
+    ws = wb["Repuestos"]
+    hdr = [str(ws.cell(1, c).value or "").strip() for c in range(1, ws.max_column + 1)]
+
+    def col(nombre):
+        for i, h in enumerate(hdr):
+            if h.upper().replace("\n", " ").startswith(nombre):
+                return i + 1
+        raise ValueError(f"No se encontró la columna «{nombre}» en la hoja Repuestos.")
+
+    c_mod, c_plan, c_vig, c_cod = col("MODELO"), col("CODIGO PLAN"), col("VIGENCIA"), col("CODIGOS")
+    c_reem, c_ins, c_bod, c_qty, c_tmo = col("REEMBOLSO"), col("ES INSUMO"), col("TIPO BODEGA"), col("QTY"), col("TIEMPO")
+    c_km = {}
+    for i, h in enumerate(hdr):
+        for k in KMS:
+            if h == km_codigo(k) and k not in c_km:
+                c_km[k] = i + 1
+    if len(c_km) != len(KMS):
+        raise ValueError("No se encontraron todas las columnas de kilometraje (00000E05 … 00020E00).")
+
+    cols_t = _columnas_tempario()
+    recetas, planes = [], {}
+    for r in range(2, ws.max_row + 1):
+        plan = ws.cell(r, c_plan).value
+        item = ws.cell(r, c_cod).value
+        if not plan or not item:
+            continue
+        plan = str(plan).strip()
+        vig = ws.cell(r, c_vig).value
+        vig = vig.strftime("%Y-%m-%d") if hasattr(vig, "strftime") else str(vig or "")
+        if plan not in planes:
+            desc = str(ws.cell(r, c_mod).value or plan)
+            ct, nt = asignar_tempario(desc, plan, cols_t)
+            planes[plan] = {"codigo_plan": plan, "descripcion": desc, "modelo": nt, "codigo_tempario": ct,
+                            "nombre_tempario": nt, "vigencia": vig}
+        fila = {"codigo_plan": plan, "item": str(item).strip(), "cantidad": a_num(ws.cell(r, c_qty).value, 1),
+                "reembolso": ws.cell(r, c_reem).value or "NO", "es_insumo": ws.cell(r, c_ins).value or "NO",
+                "tipo_bodega": ws.cell(r, c_bod).value or "", "tiempo_mo": a_num(ws.cell(r, c_tmo).value),
+                "vigencia": vig}
+        for k in KMS:
+            fila[f"k{k}"] = "SI" if str(ws.cell(r, c_km[k]).value or "").strip().upper() == "SI" else ""
+        recetas.append(fila)
+
+    sin_precio = sorted({f["item"] for f in recetas} - vistos)
+    for c in sin_precio:
+        alertas.append(f"Ítem usado en recetas sin precio en el maestro: {c}")
+    return (pd.DataFrame(partes, columns=COLS_PARTES), pd.DataFrame(planes.values(), columns=COLS_PLANES),
+            pd.DataFrame(recetas, columns=COLS_RECETAS), alertas)
+
+
+# ---------- cálculos ----------
+def detalle_mantenimiento(datos, plan: str, k: int) -> pd.DataFrame:
+    rec = datos["recetas"]
+    r = rec[(rec["codigo_plan"] == plan) & (rec[f"k{k}"] == "SI")]
+    p = datos["partes"].set_index("codigo")
+    filas = []
+    for _, x in r.iterrows():
+        info = p.loc[x["item"]] if x["item"] in p.index else None
+        pvp = float(info["pvp"]) if info is not None else 0.0
+        pvc = float(info["pvc"]) if info is not None else 0.0
+        filas.append({"Código": x["item"], "Descripción": info["descripcion"] if info is not None else "⚠️ sin precio",
+                      "Cantidad": x["cantidad"], "PVP unit.": pvp, "Subtotal PVP": round(pvp * x["cantidad"], 2),
+                      "PVC unit.": pvc, "Subtotal PVC": round(pvc * x["cantidad"], 2), "Horas MO": x["tiempo_mo"]})
+    return pd.DataFrame(filas)
+
+
+def resumen_plan(datos, plan: str) -> pd.DataFrame:
+    hp, hc = datos["param"]["hora_pvp"], datos["param"]["hora_pvc"]
+    filas = []
+    for k in KMS:
+        d = detalle_mantenimiento(datos, plan, k)
+        if d.empty:
+            continue
+        horas = round(d["Horas MO"].sum(), 2)
+        rp, rc = round(d["Subtotal PVP"].sum(), 2), round(d["Subtotal PVC"].sum(), 2)
+        filas.append({"Kilometraje": km_txt(k), "km": k, "Ítems": len(d), "Horas MO": horas,
+                      "Repuestos PVP": rp, "MO PVP": round(horas * hp, 2), "Total PVP": round(rp + horas * hp, 2),
+                      "Repuestos PVC": rc, "MO PVC": round(horas * hc, 2), "Total PVC": round(rc + horas * hc, 2)})
+    return pd.DataFrame(filas)
+
+
+# ---------- generación de archivos para el ERP ----------
+def _copiar_estilo(origen, destino):
+    if origen.has_style:
+        destino.font, destino.border, destino.fill = copy(origen.font), copy(origen.border), copy(origen.fill)
+        destino.number_format, destino.alignment = origen.number_format, copy(origen.alignment)
+
+
+def generar_recetas(datos) -> bytes:
+    import openpyxl
+    from datetime import datetime as dt
+    wb = openpyxl.load_workbook(PLANTILLA_RECETAS)
+    ws = wb.worksheets[0]
+    modelo = [ws.cell(3, c) for c in range(1, 10 + len(KMS))]
+    for r in range(3, ws.max_row + 1):
+        for c in range(1, ws.max_column + 1):
+            ws.cell(r, c).value = None
+    p = datos["partes"].set_index("codigo")
+    rec = datos["recetas"]
+    orden = {c: i for i, c in enumerate(datos["planes"]["codigo_plan"])}
+    rec = rec.assign(_o=rec["codigo_plan"].map(orden).fillna(9999)).sort_values("_o", kind="stable")
+    for i, (_, x) in enumerate(rec.iterrows(), start=3):
+        item = x["item"]
+        cat = str(p.loc[item, "catalogo"]) if item in p.index else item.split("_")[0]
+        try:
+            vig = dt.strptime(x["vigencia"][:10], "%Y-%m-%d")
+        except ValueError:
+            vig = x["vigencia"]
+        valores = ["KIA", x["codigo_plan"], vig, cat, item.split("_", 1)[1] if "_" in item else item,
+                   float(x["cantidad"]), x["reembolso"], x["es_insumo"], x["tipo_bodega"]]
+        valores += ["SI" if x[f"k{k}"] == "SI" else None for k in KMS]
+        for j, v in enumerate(valores, start=1):
+            celda = ws.cell(i, j)
+            if i > 2027 or not celda.has_style:
+                _copiar_estilo(modelo[j - 1], celda)
+            celda.value = v
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def horas_por_tempario(datos) -> dict:
+    """{codigo_tempario: (nombre, [horas por km])}; si las versiones difieren, toma el MENOR por km
+    (entre las versiones que sí tienen mantenimiento en ese kilometraje)."""
+    rec, planes = datos["recetas"], datos["planes"]
+    grupos = {}
+    for _, pl in planes.iterrows():
+        r = rec[rec["codigo_plan"] == pl["codigo_plan"]]
+        horas = [round(r.loc[r[f"k{k}"] == "SI", "tiempo_mo"].sum(), 2) for k in KMS]
+        cod = pl["codigo_tempario"] or pl["codigo_plan"]
+        nom, prev = grupos.get(cod, (pl["nombre_tempario"] or pl["descripcion"], [None] * len(KMS)))
+        grupos[cod] = (nom, [b if a is None or a == 0 else (a if b == 0 else min(a, b)) for a, b in zip(prev, horas)])
+    return {c: (n, [float(h or 0.0) for h in hs]) for c, (n, hs) in grupos.items()}
+
+
+def versiones_distintas(datos) -> list:
+    rec, planes = datos["recetas"], datos["planes"]
+    por_grupo = defaultdict(dict)
+    for _, pl in planes.iterrows():
+        r = rec[rec["codigo_plan"] == pl["codigo_plan"]]
+        por_grupo[pl["codigo_tempario"]][pl["descripcion"]] = tuple(
+            round(r.loc[r[f"k{k}"] == "SI", "tiempo_mo"].sum(), 2) for k in KMS)
+    return [(g, list(v)) for g, v in por_grupo.items() if len(set(v.values())) > 1]
+
+
+def generar_tempario(datos) -> bytes:
+    import openpyxl
+    wb = openpyxl.load_workbook(PLANTILLA_TEMPARIO)
+    ws = wb.worksheets[0]
+    grupos = horas_por_tempario(datos)
+    existentes = {str(ws.cell(1, c).value): c for c in range(5, ws.max_column + 1) if ws.cell(1, c).value}
+    ultima = ws.max_column
+    for cod, (nom, horas) in grupos.items():
+        c = existentes.get(cod)
+        if c is None:
+            ultima += 1
+            c = ultima
+            for r in range(1, 43):
+                _copiar_estilo(ws.cell(r, ultima - 1), ws.cell(r, c))
+            ws.cell(1, c).value, ws.cell(2, c).value = cod, nom
+            ws.column_dimensions[openpyxl.utils.get_column_letter(c)].width = \
+                ws.column_dimensions[openpyxl.utils.get_column_letter(ultima - 1)].width
+        for i, k in enumerate(KMS):
+            ws.cell(3 + i, c).value = horas[i]
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def excel_resumen(datos, plan: str) -> bytes:
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        resumen_plan(datos, plan).drop(columns="km").to_excel(w, sheet_name="Resumen", index=False)
+        for k in KMS:
+            d = detalle_mantenimiento(datos, plan, k)
+            if not d.empty:
+                d.to_excel(w, sheet_name=f"{k}K", index=False)
+    return buf.getvalue()
+
+
+# ---------- pantallas ----------
+def _fmt_dinero(df, cols):
+    return {c: st.column_config.NumberColumn(c, format="$ %.2f") for c in cols if c in df.columns}
+
+
+def pm_revisar(datos):
+    planes = datos["planes"]
+    if planes.empty:
+        st.info("Todavía no hay planes cargados. Un administrador debe importar el Tablero de Precios "
+                "en la pestaña «Importar».")
+        return
+    izq, der = st.columns([1, 2.3])
+    with izq.container(border=True):
+        st.markdown("**① Seleccione el modelo**")
+        modelos = sorted(planes["modelo"].unique())
+        modelo = st.selectbox("Modelo", modelos, index=None, placeholder="Seleccione modelo",
+                              label_visibility="collapsed")
+        plan = None
+        if modelo:
+            vers = planes[planes["modelo"] == modelo]
+            st.markdown("**② Seleccione la versión**")
+            etiqueta = st.selectbox("Versión", vers["descripcion"].tolist(), label_visibility="collapsed")
+            fila = vers[vers["descripcion"] == etiqueta].iloc[0]
+            plan = fila["codigo_plan"]
+            st.caption(f"Código de plan: **{plan}**  \nVigencia: {fila['vigencia']}")
+    with der:
+        if not plan:
+            with st.container(border=True):
+                st.markdown("### Seleccione un modelo\nLuego revise sus mantenimientos por kilometraje.")
+            return
+        res = resumen_plan(datos, plan)
+        if res.empty:
+            st.warning("Este plan no tiene ítems asignados.")
+            return
+        a, b, c = st.columns(3)
+        a.metric("Mantenimientos", len(res))
+        b.metric("Hasta", res["Kilometraje"].iloc[-1])
+        c.metric("Total plan PVP", f"$ {res['Total PVP'].sum():,.2f}")
+        st.markdown("**Resumen por kilometraje**")
+        st.dataframe(res.drop(columns="km"), hide_index=True, use_container_width=True,
+                     column_config=_fmt_dinero(res, ["Repuestos PVP", "MO PVP", "Total PVP", "Repuestos PVC",
+                                                     "MO PVC", "Total PVC"]))
+        st.markdown("**Detalle de un mantenimiento**")
+        k = st.selectbox("Kilometraje", res["km"].tolist(), format_func=km_txt)
+        det = detalle_mantenimiento(datos, plan, k)
+        st.dataframe(det, hide_index=True, use_container_width=True,
+                     column_config=_fmt_dinero(det, ["PVP unit.", "Subtotal PVP", "PVC unit.", "Subtotal PVC"]))
+        fr = res[res["km"] == k].iloc[0]
+        st.markdown(f"Mano de obra: **{fr['Horas MO']} h** · Total PVP **$ {fr['Total PVP']:,.2f}** · "
+                    f"Total PVC **$ {fr['Total PVC']:,.2f}**")
+        st.download_button("⬇️ Descargar este plan en Excel", excel_resumen(datos, plan),
+                           file_name=f"Plan_{plan}.xlsx", use_container_width=True)
+
+
+def pm_descargas(datos):
+    if datos["recetas"].empty:
+        st.info("Todavía no hay datos cargados.")
+        return
+    st.write("Archivos con el **formato exacto** de carga al ERP, generados con la información vigente "
+             "en Smart Service 360°.")
+    a, b = st.columns(2)
+    with a.container(border=True):
+        st.markdown("#### 📄 Recetas")
+        st.caption(f"{datos['recetas']['codigo_plan'].nunique()} planes · {len(datos['recetas'])} líneas")
+        if st.button("Generar Recetas", use_container_width=True):
+            st.session_state.dl_recetas = generar_recetas(datos)
+        if st.session_state.get("dl_recetas"):
+            st.download_button("⬇️ Descargar Recetas.xlsx", st.session_state.dl_recetas, type="primary",
+                               file_name=f"Recetas_{datetime.now(ZONA):%d-%m-%Y}.xlsx", use_container_width=True)
+    with b.container(border=True):
+        st.markdown("#### ⏱️ Tempario")
+        st.caption(f"{len(horas_por_tempario(datos))} modelos · horas de mano de obra por kilometraje")
+        if st.button("Generar Tempario", use_container_width=True):
+            st.session_state.dl_tempario = generar_tempario(datos)
+        if st.session_state.get("dl_tempario"):
+            st.download_button("⬇️ Descargar Tempario.xlsx", st.session_state.dl_tempario, type="primary",
+                               file_name=f"Temparios_{datetime.now(ZONA):%d-%m-%Y}.xlsx", use_container_width=True)
+        dif = versiones_distintas(datos)
+        if dif:
+            with st.expander(f"ℹ️ {len(dif)} modelos tienen versiones con horas distintas"):
+                st.caption("El Tempario tiene una sola columna por modelo; se usa el menor tiempo de sus versiones "
+                           "en cada kilometraje.")
+                for g, v in dif:
+                    st.write(f"**{g}:** " + " · ".join(v))
+
+
+def pm_importar(datos):
+    st.write("Cargue el **Tablero de Precios** (hojas «Repuestos» y «Maestro de partes»). "
+             "Reemplaza **todos** los planes, recetas y precios guardados en el sistema.")
+    archivo = st.file_uploader("Tablero de Precios (.xlsx)", type=["xlsx"])
+    if not archivo:
+        return
+    try:
+        with st.spinner("Leyendo el archivo…"):
+            partes, planes, recetas, alertas = importar_tablero(archivo)
+    except Exception as e:
+        st.error(f"No se pudo leer el archivo: {e}")
+        return
+    a, b, c = st.columns(3)
+    a.metric("Repuestos", len(partes))
+    b.metric("Planes", len(planes))
+    c.metric("Líneas de receta", len(recetas))
+    if alertas:
+        with st.expander(f"⚠️ {len(alertas)} alertas para revisar", expanded=True):
+            for x in alertas:
+                st.write("• " + x)
+    with st.expander("Ver planes detectados"):
+        st.dataframe(planes, hide_index=True, use_container_width=True)
+    ok = st.checkbox("Confirmo que quiero reemplazar los datos actuales con este archivo")
+    if st.button("Importar", type="primary", disabled=not ok):
+        with st.spinner("Guardando… puede tardar un minuto"):
+            guardar_tabla("PM_Partes", partes)
+            guardar_tabla("PM_Planes", planes)
+            guardar_tabla("PM_Recetas", recetas)
+            pm_guardar("PM_Param", pd.DataFrame([{"clave": k, "valor": v} for k, v in datos["param"].items()]),
+                       f"Importó Tablero de Precios ({len(planes)} planes, {len(recetas)} líneas)")
+        st.success("✅ Datos importados.")
+        st.rerun()
+
+
+def pm_editar(datos):
+    seccion = st.radio("Editar", ["Precios", "Recetas", "Planes", "Parámetros", "Historial"], horizontal=True,
+                       label_visibility="collapsed")
+    if seccion == "Precios":
+        st.caption("Edite precios o agregue repuestos al final de la tabla. Los cambios se aplican a todos los planes.")
+        ed = st.data_editor(datos["partes"], num_rows="dynamic", hide_index=True, use_container_width=True,
+                            key="ed_partes", column_config={
+                                "pvp": st.column_config.NumberColumn("PVP", format="%.2f", min_value=0),
+                                "pvc": st.column_config.NumberColumn("PVC", format="%.2f", min_value=0)})
+        if st.button("💾 Guardar precios", type="primary"):
+            ed = ed[ed["codigo"].astype(str).str.strip() != ""]
+            if ed["codigo"].duplicated().any():
+                st.error("Hay códigos repetidos: " + ", ".join(ed.loc[ed["codigo"].duplicated(), "codigo"]))
+            elif (ed["pvc"] > ed["pvp"]).any():
+                st.error("Hay repuestos con PVC mayor que PVP: " + ", ".join(ed.loc[ed["pvc"] > ed["pvp"], "codigo"]))
+            else:
+                pm_guardar("PM_Partes", ed, "Editó precios de repuestos")
+                st.success("Precios guardados.")
+                st.rerun()
+
+    elif seccion == "Recetas":
+        planes = datos["planes"]
+        plan = st.selectbox("Plan", planes["codigo_plan"].tolist(),
+                            format_func=lambda c: f"{planes.set_index('codigo_plan').loc[c, 'descripcion']} · {c}")
+        rec = datos["recetas"]
+        actual = rec[rec["codigo_plan"] == plan].copy()
+        vista = actual[["item", "cantidad", "tiempo_mo", "reembolso", "es_insumo", "tipo_bodega"] + KCOLS].copy()
+        for kc in KCOLS:
+            vista[kc] = vista[kc] == "SI"
+        cfg = {"item": st.column_config.SelectboxColumn("Ítem", options=sorted(datos["partes"]["codigo"]), required=True),
+               "cantidad": st.column_config.NumberColumn("Cant.", min_value=0, format="%.2f"),
+               "tiempo_mo": st.column_config.NumberColumn("Horas MO", min_value=0, format="%.2f"),
+               "reembolso": st.column_config.SelectboxColumn("Reembolso", options=["SI", "NO"]),
+               "es_insumo": st.column_config.SelectboxColumn("Insumo", options=["SI", "NO"])}
+        cfg.update({f"k{k}": st.column_config.CheckboxColumn(f"{k}K") for k in KMS})
+        st.caption("Marque en qué kilometrajes se cambia cada ítem. Agregue filas al final de la tabla.")
+        ed = st.data_editor(vista, num_rows="dynamic", hide_index=True, use_container_width=True,
+                            column_config=cfg, key=f"ed_rec_{plan}")
+        if st.button("💾 Guardar receta", type="primary"):
+            ed = ed.dropna(subset=["item"])
+            vig = planes.set_index("codigo_plan").loc[plan, "vigencia"]
+            nuevo = ed.assign(codigo_plan=plan, vigencia=vig)
+            nuevo[["reembolso", "es_insumo"]] = nuevo[["reembolso", "es_insumo"]].fillna("NO")
+            nuevo["tipo_bodega"] = nuevo["tipo_bodega"].fillna("CUSTODIA")
+            nuevo[["cantidad", "tiempo_mo"]] = nuevo[["cantidad", "tiempo_mo"]].fillna(0)
+            for kc in KCOLS:
+                nuevo[kc] = nuevo[kc].map(lambda v: "SI" if v is True else "")
+            completo = pd.concat([rec[rec["codigo_plan"] != plan], nuevo[COLS_RECETAS]], ignore_index=True)
+            pm_guardar("PM_Recetas", completo, f"Editó la receta del plan {plan}")
+            st.success("Receta guardada.")
+            st.rerun()
+
+    elif seccion == "Planes":
+        st.caption("Datos de cada plan. El código de Tempario agrupa las versiones en una columna del Tempario.")
+        ed = st.data_editor(datos["planes"], hide_index=True, use_container_width=True, key="ed_planes",
+                            disabled=["codigo_plan"])
+        if st.button("💾 Guardar planes", type="primary"):
+            pm_guardar("PM_Planes", ed, "Editó datos de planes")
+            st.success("Planes guardados.")
+            st.rerun()
+        st.divider()
+        st.markdown("**➕ Crear plan nuevo**")
+        with st.form("nuevo_plan", clear_on_submit=True):
+            a, b = st.columns(2)
+            cod = a.text_input("Código de plan *", placeholder="Ej. SP3GSL1500A42").strip().upper()
+            desc = b.text_input("Descripción *", placeholder="Ej. Seltos SP3c 1.5 IVT").strip()
+            a, b, c = st.columns(3)
+            modelo = a.text_input("Modelo *", placeholder="Ej. Seltos SP3c").strip()
+            ctemp = b.text_input("Código Tempario *", placeholder="Ej. SP3").strip()
+            vig = c.date_input("Vigencia", format="DD/MM/YYYY")
+            copiar = st.selectbox("Copiar la receta de (opcional)", [""] + datos["planes"]["codigo_plan"].tolist())
+            if st.form_submit_button("Crear plan", type="primary"):
+                if not (cod and desc and modelo and ctemp):
+                    st.error("Complete los campos obligatorios.")
+                elif cod in set(datos["planes"]["codigo_plan"]):
+                    st.error("Ese código de plan ya existe.")
+                else:
+                    fila = {"codigo_plan": cod, "descripcion": desc, "modelo": modelo, "codigo_tempario": ctemp,
+                            "nombre_tempario": modelo, "vigencia": vig.strftime("%Y-%m-%d")}
+                    guardar_tabla("PM_Planes", pd.concat([datos["planes"], pd.DataFrame([fila])], ignore_index=True))
+                    if copiar:
+                        base = datos["recetas"][datos["recetas"]["codigo_plan"] == copiar]
+                        base = base.assign(codigo_plan=cod, vigencia=fila["vigencia"])
+                        guardar_tabla("PM_Recetas", pd.concat([datos["recetas"], base], ignore_index=True))
+                    registrar(f"Creó el plan {cod}" + (f" copiando {copiar}" if copiar else ""))
+                    pm_datos.clear()
+                    st.success(f"Plan {cod} creado. Edite su receta en «Recetas».")
+                    st.rerun()
+
+    elif seccion == "Parámetros":
+        with st.form("param"):
+            a, b = st.columns(2)
+            hp = a.number_input("Hora hombre a PVP ($)", value=float(datos["param"]["hora_pvp"]), min_value=0.0)
+            hc = b.number_input("Hora hombre a PVC ($)", value=float(datos["param"]["hora_pvc"]), min_value=0.0)
+            if st.form_submit_button("💾 Guardar", type="primary"):
+                pm_guardar("PM_Param", pd.DataFrame([{"clave": "hora_pvp", "valor": hp},
+                                                     {"clave": "hora_pvc", "valor": hc}]),
+                           f"Cambió hora hombre: PVP {hp} · PVC {hc}")
+                st.success("Parámetros guardados.")
+                st.rerun()
+
+    else:
+        hist = leer_tabla("PM_Historial")
+        if hist.empty:
+            st.info("Sin cambios registrados.")
+        else:
+            st.dataframe(hist.iloc[::-1], hide_index=True, use_container_width=True)
+
+
+def pagina_planes():
+    encabezado("🔧 Planes de mantenimiento")
+    try:
+        datos = pm_datos()
+    except Exception as e:
+        st.error(f"No se pudieron cargar los datos: {e}")
+        return
+    es_admin = st.session_state.user["rol"] == "Administrador"
+    nombres = ["🔎 Revisar plan", "⬇️ Descargas ERP"] + (["✏️ Editar", "📥 Importar"] if es_admin else [])
+    tabs = st.tabs(nombres)
+    with tabs[0]:
+        pm_revisar(datos)
+    with tabs[1]:
+        pm_descargas(datos)
+    if es_admin:
+        with tabs[2]:
+            if datos["planes"].empty:
+                st.info("Primero importe el Tablero de Precios.")
+            else:
+                pm_editar(datos)
+        with tabs[3]:
+            pm_importar(datos)
+
+
+# ---------------------------------------------------------------------------
 # Registro de módulos: para agregar uno nuevo, añada una entrada aquí y su función
 # ---------------------------------------------------------------------------
 MODULOS = [
     {"id": "productividad", "nombre": "Productividad", "icono": "📈", "funcion": pagina_productividad,
      "desc": "Indicadores de productividad de talleres y técnicos.", "roles": ["Administrador", "Jefe de taller"]},
+    {"id": "planes", "nombre": "Planes de mantenimiento", "icono": "🔧", "funcion": pagina_planes,
+     "desc": "Revisar planes por modelo, editar recetas y precios, descargar archivos para el ERP.",
+     "roles": ["Administrador", "Jefe de taller"]},
     {"id": "usuarios", "nombre": "Usuarios", "icono": "👥", "funcion": pagina_usuarios,
      "desc": "Crear, activar o desactivar usuarios y restablecer contraseñas.", "roles": ["Administrador"]},
     {"id": "cuenta", "nombre": "Mi cuenta", "icono": "🔑", "funcion": pagina_mi_cuenta,
