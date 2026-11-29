@@ -955,6 +955,19 @@ CSS_PLANES = """
 .pm-paso span { background:#05141F; color:#fff; width:28px; height:28px; border-radius:50%; display:inline-flex;
                 align-items:center; justify-content:center; font-size:.9rem; }
 div[data-testid="stPills"] button { border-radius:20px !important; }
+.pm-sis { font-weight:800; color:#05141F; margin:16px 0 4px 0; font-size:1.02rem; }
+.pm-act { display:flex; gap:12px; align-items:flex-start; padding:9px 0; border-bottom:1px solid #EEF0F3; }
+.pm-act .ok { background:#E3F8F5; color:#0E9C90; border-radius:50%; width:24px; height:24px; display:inline-flex;
+              align-items:center; justify-content:center; font-weight:800; flex:none; }
+.pm-act .d { font-weight:600; color:#1f2937; }
+.pm-act .c { color:#8a919c; font-size:.82rem; }
+.pm-matriz { border-collapse:collapse; font-size:.85rem; width:100%; }
+.pm-matriz th, .pm-matriz td { padding:6px 6px; text-align:center; border-bottom:1px solid #F0F2F5; white-space:nowrap; }
+.pm-matriz th { color:#6b7280; font-weight:600; }
+.pm-matriz td { color:#14C3B4; font-size:1rem; }
+.pm-matriz .act { text-align:left; color:#1f2937; font-size:.88rem; position:sticky; left:0; background:#fff; min-width:260px; }
+.pm-matriz .sel { background:#EEF4FD; }
+.pm-matriz tr.grp td { text-align:left; font-weight:800; color:#05141F; background:#F7F9FC; font-size:.9rem; }
 </style>
 """
 
@@ -989,6 +1002,97 @@ def html_resumen(res: pd.DataFrame, nivel: str, sel: int, prox) -> str:
         for _, r in res.iterrows())
     return (f'<table class="pm-tabla"><tr><th>Kilometraje</th><th>Ítems</th><th>Mano de obra</th><th>Repuestos</th>'
             f'<th>MO</th><th>Total {nivel}</th></tr>{filas}</table>')
+
+
+# ---------- actividades deducidas de los repuestos ----------
+# (patrón sobre la descripción o el código, actividad, sistema). La primera regla que coincide gana.
+REGLAS_ACTIVIDAD = [
+    (r"INSUMOS MANTENIMIENTO", None, None),
+    (r"ARANDELA|FILTRO DE ACEITE|ACEITE .*(GASOLINA|DIESEL)", "Cambio de aceite de motor y filtro de aceite", "Motor"),
+    (r"OPTIMIZADOR DE ACEITE", "Aplicación de optimizador de aceite de motor", "Motor"),
+    (r"FILTRO (DE )?AIRE MOTOR", "Reemplazo del filtro de aire del motor", "Motor"),
+    (r"TRAMPA DE AGUA", "Reemplazo del filtro trampa de agua", "Motor"),
+    (r"FILTRO DE COMBUSTIBLE", "Reemplazo del filtro de combustible", "Motor"),
+    (r"FILTRO DE VAPORES", "Reemplazo del filtro de vapores", "Motor"),
+    (r"BUJIA", "Reemplazo de bujías", "Motor"),
+    (r"DISTRIBUCI", "Reemplazo del kit de distribución (correa, tensor y poleas)", "Motor"),
+    (r"BOMBA DE AGUA", "Reemplazo de la bomba de agua", "Motor"),
+    (r"BANDA DE ACCESORIOS", "Reemplazo de la banda de accesorios (incluye tensor y poleas)", "Motor"),
+    (r"REFRIGERANTE", "Cambio de refrigerante del motor", "Motor"),
+    (r"CUERPO DE ACELERACI", "Limpieza del cuerpo de aceleración", "Motor"),
+    (r"ADMISION Y COMBUSTIBLE", "Limpieza del sistema de admisión y combustible", "Motor"),
+    (r"LIMPIADOR SISTEMA DE COMBUSTIBLE", "Limpieza del sistema de combustible", "Motor"),
+    (r"CAJA MANUAL", "Cambio de aceite de caja manual", "Transmisión"),
+    (r"FILTRO DE PRESION CAJA CVT", "Reemplazo del filtro de presión de caja CVT", "Transmisión"),
+    (r"CVT", "Cambio de aceite de caja CVT/IVT", "Transmisión"),
+    (r"CAJA AUTOMATICA", "Cambio de aceite de caja automática", "Transmisión"),
+    (r"DCT", "Cambio de aceite de caja DCT", "Transmisión"),
+    (r"REDUCTOR", "Cambio de aceite del reductor", "Transmisión"),
+    (r"TRANSFER", "Cambio de aceite de caja de transferencia", "Transmisión"),
+    (r"DIFERENCIAL", "Cambio de aceite de diferencial", "Transmisión"),
+    (r"PSF|DIRECCI", "Cambio de fluido de dirección hidráulica", "Dirección"),
+    (r"L[IÍ]QUIDO DE FRENOS", "Cambio de líquido de frenos", "Frenos"),
+    (r"PIEZAS DE FRENOS", "Limpieza y ajuste de frenos", "Frenos"),
+    (r"PART[IÍ]CULAS A/C|CABINA|POLEN", "Reemplazo del filtro de cabina (A/C)", "Climatización"),
+    (r"PARABRISAS", "Relleno de líquido limpiaparabrisas", "Carrocería"),
+    (r"SILIC", "Aplicación de silicón líquido", "Carrocería"),
+]
+ICONOS_SISTEMA = {"Motor": "⚙️", "Transmisión": "🔩", "Dirección": "🛞", "Frenos": "🛑", "Climatización": "❄️",
+                  "Carrocería": "🚗", "Otros": "🔧"}
+
+
+def actividad_de(codigo: str, descripcion: str):
+    texto = f"{descripcion} {codigo}".upper()
+    for patron, act, sistema in REGLAS_ACTIVIDAD:
+        if re.search(patron, texto):
+            return act, sistema
+    return f"Reemplazo de {str(descripcion).strip().lower()}", "Otros"
+
+
+def actividades(datos, plan: str, k: int) -> list:
+    """[(sistema, actividad, [repuestos])] para un mantenimiento, en orden de sistema."""
+    det = detalle_mantenimiento(datos, plan, k)
+    grupos = {}
+    for _, r in det.iterrows():
+        act, sis = actividad_de(r["Código"], r["Descripción"])
+        if act:
+            grupos.setdefault((sis, act), []).append(str(r["Descripción"]))
+    orden = list(ICONOS_SISTEMA)
+    return sorted([(s, a, i) for (s, a), i in grupos.items()], key=lambda x: (orden.index(x[0]), x[1]))
+
+
+def html_actividades(lista: list, k: int, proximo: bool) -> str:
+    badge = '<span class="pm-badge">Próximo mantenimiento</span>' if proximo else ""
+    cuerpo, actual = "", None
+    for sis, act, items in lista:
+        if sis != actual:
+            cuerpo += f'<div class="pm-sis">{ICONOS_SISTEMA.get(sis, "🔧")} {sis}</div>'
+            actual = sis
+        cuerpo += (f'<div class="pm-act"><span class="ok">✓</span><div><div class="d">{act}</div>'
+                   f'<div class="c">{" · ".join(items)}</div></div></div>')
+    return (f'<div class="pm-card"><div class="pm-det-tit"><h3>📋 Actividades · {km_txt(k)}</h3>{badge}</div>'
+            f'<div style="color:#8a919c;font-size:.9rem;margin-bottom:4px">{len(lista)} actividades</div>{cuerpo}</div>')
+
+
+def html_matriz(datos, plan: str, res: pd.DataFrame, sel: int, prox) -> str:
+    kms = res["km"].tolist()
+    filas = {}
+    for k in kms:
+        for sis, act, _ in actividades(datos, plan, k):
+            filas.setdefault((sis, act), set()).add(k)
+    orden = list(ICONOS_SISTEMA)
+    cab = "".join(f'<th class="{"sel" if k == sel else ""}">{k}K{"<br>⭐" if k == prox else ""}</th>' for k in kms)
+    cuerpo, actual = "", None
+    for (sis, act), ks in sorted(filas.items(), key=lambda x: (orden.index(x[0][0]), x[0][1])):
+        if sis != actual:
+            cuerpo += f'<tr class="grp"><td colspan="{len(kms) + 1}">{ICONOS_SISTEMA.get(sis, "🔧")} {sis}</td></tr>'
+            actual = sis
+        celdas = "".join(f'<td class="{"sel" if k == sel else ""}">{"●" if k in ks else ""}</td>' for k in kms)
+        cuerpo += f'<tr><td class="act">{act}</td>{celdas}</tr>'
+    return (f'<div class="pm-card" style="padding:16px"><div style="overflow-x:auto"><table class="pm-matriz">'
+            f'<tr><th class="act">Actividad</th>{cab}</tr>{cuerpo}</table></div>'
+            f'<div style="color:#8a919c;font-size:.85rem;margin-top:8px">● se realiza en ese mantenimiento · '
+            f'⭐ próximo mantenimiento</div></div>')
 
 
 def pm_revisar(datos):
@@ -1044,11 +1148,19 @@ def pm_revisar(datos):
                      key=f"pills_{plan}", label_visibility="collapsed") or defecto
         fila = res[res["km"] == k].iloc[0].to_dict()
         hora = datos["param"]["hora_pvp"] if nivel == "PVP" else datos["param"]["hora_pvc"]
-        st.markdown(html_detalle(detalle_mantenimiento(datos, plan, k), fila, k, nivel, k == prox, hora),
-                    unsafe_allow_html=True)
-        st.write("")
-        with st.expander("📋 Ver todos los mantenimientos del plan"):
+        t1, t2, t3 = st.tabs(["🧰 Repuestos y precios", "📋 Actividades", "🗓️ Plan completo"])
+        with t1:
+            st.markdown(html_detalle(detalle_mantenimiento(datos, plan, k), fila, k, nivel, k == prox, hora),
+                        unsafe_allow_html=True)
+        with t2:
+            st.markdown(html_actividades(actividades(datos, plan, k), k, k == prox), unsafe_allow_html=True)
+        with t3:
+            st.markdown("**Actividades por kilometraje**")
+            st.markdown(html_matriz(datos, plan, res, k, prox), unsafe_allow_html=True)
+            st.write("")
+            st.markdown(f"**Costos por kilometraje ({nivel})**")
             st.markdown(html_resumen(res, nivel, k, prox), unsafe_allow_html=True)
+        st.write("")
         st.download_button("⬇️ Descargar este plan en Excel", excel_resumen(datos, plan),
                            file_name=f"Plan_{plan}.xlsx", use_container_width=True)
 
