@@ -949,7 +949,7 @@ CSS_PLANES = """
 .pm-tabla td { text-align:right; padding:8px 10px; border-bottom:1px solid #F0F2F5; }
 .pm-tabla tr.sel td { background:#EEF4FD; font-weight:700; }
 .pm-tabla tr.prox td:first-child::after { content:" · próximo"; color:#F28C28; font-weight:700; }
-.st-key-pm_sel { background:#fff; border:1px solid #E6E9EE; border-radius:18px; padding:20px 20px 8px 20px;
+.st-key-pm_sel { background:#fff; border:1px solid #E6E9EE; border-radius:18px; padding:14px 22px 6px 22px;
                  box-shadow:0 4px 18px rgba(5,20,31,.06); }
 .pm-paso { display:flex; align-items:center; gap:10px; font-weight:700; color:#05141F; margin:6px 0 4px 0; }
 .pm-paso span { background:#05141F; color:#fff; width:28px; height:28px; border-radius:50%; display:inline-flex;
@@ -972,11 +972,28 @@ div[data-testid="stPills"] button { border-radius:20px !important; }
 """
 
 
+MARGEN_KM = 1000  # tolerancia: con 20.800 km todavía le toca el de 20.000
+
+
 def _paso(n, texto):
     st.markdown(f'<div class="pm-paso"><span>{n}</span>{texto}</div>', unsafe_allow_html=True)
 
 
-def html_detalle(det: pd.DataFrame, fila: dict, k: int, nivel: str, proximo: bool, hora: float) -> str:
+def html_totales(fila: dict, nivel: str, hora: float, n_items: int) -> str:
+    otro = "PVC" if nivel == "PVP" else "PVP"
+    return (f'<div class="pm-card"><div style="font-weight:800;color:#05141F;font-size:1.1rem;margin-bottom:10px">'
+            f'Resumen</div>'
+            f'<div class="pm-mo"><span>🧰 Repuestos ({n_items})</span><b>{dinero(fila[f"Repuestos {nivel}"])}</b></div>'
+            f'<div class="pm-mo"><span>🛠️ Mano de obra · {num_es(fila["Horas MO"])} h × {dinero(hora)}</span>'
+            f'<b>{dinero(fila[f"MO {nivel}"])}</b></div>'
+            f'<div class="pm-total" style="display:block"><small>Total mantenimiento ({nivel})</small>'
+            f'<b>{dinero(fila[f"Total {nivel}"])}</b></div>'
+            f'<div style="color:#6b7280;font-size:.9rem;margin-top:10px;text-align:center">Total a {otro}: '
+            f'<b>{dinero(fila[f"Total {otro}"])}</b></div></div>')
+
+
+def html_detalle(det: pd.DataFrame, fila: dict, k: int, nivel: str, proximo: bool, hora: float,
+                 con_total: bool = True) -> str:
     col_u, col_s = ("PVP unit.", "Subtotal PVP") if nivel == "PVP" else ("PVC unit.", "Subtotal PVC")
     otro = "PVC" if nivel == "PVP" else "PVP"
     items = "".join(
@@ -986,12 +1003,12 @@ def html_detalle(det: pd.DataFrame, fila: dict, k: int, nivel: str, proximo: boo
     badge = '<span class="pm-badge">Próximo mantenimiento</span>' if proximo else ""
     return (f'<div class="pm-card"><div class="pm-det-tit"><h3>🔧 Mantenimiento {km_txt(k)}</h3>{badge}</div>'
             f'<div class="c" style="color:#8a919c;font-size:.9rem;margin-bottom:6px">{len(det)} ítems · precios a {nivel}</div>'
-            f'{items}'
+            f'{items}' + ("" if not con_total else
             f'<div class="pm-mo"><span>🛠️ Mano de obra · {num_es(fila["Horas MO"])} h × {dinero(hora)}</span>'
             f'<b>{dinero(fila[f"MO {nivel}"])}</b></div>'
             f'<div class="pm-total"><div><small>Total mantenimiento ({nivel})</small><b>{dinero(fila[f"Total {nivel}"])}</b></div>'
             f'<div class="alt">Repuestos {dinero(fila[f"Repuestos {nivel}"])}<br>Total {otro}: '
-            f'{dinero(fila[f"Total {otro}"])}</div></div></div>')
+            f'{dinero(fila[f"Total {otro}"])}</div></div>') + '</div>')
 
 
 def html_resumen(res: pd.DataFrame, nivel: str, sel: int, prox) -> str:
@@ -1102,67 +1119,77 @@ def pm_revisar(datos):
         st.info("Todavía no hay planes cargados. Un administrador debe importar el Tablero de Precios "
                 "en la pestaña «Importar».")
         return
-    izq, der = st.columns([1, 2.4], gap="large")
-    with izq:
-        with st.container(key="pm_sel"):
-            _paso(1, "Seleccione el modelo")
+    with st.container(key="pm_sel"):
+        c1, c2, c3, c4 = st.columns([1.1, 1.4, 1, 0.8], gap="medium")
+        with c1:
+            _paso(1, "Modelo")
             modelo = st.selectbox("Modelo", sorted(planes["modelo"].unique()), index=None,
                                   placeholder="Seleccione modelo", label_visibility="collapsed")
-            plan = None
+        plan = None
+        with c2:
+            _paso(2, "Versión")
             if modelo:
                 vers = planes[planes["modelo"] == modelo]
-                _paso(2, "Seleccione la versión")
                 etiqueta = st.selectbox("Versión", vers["descripcion"].tolist(), label_visibility="collapsed")
                 fila_plan = vers[vers["descripcion"] == etiqueta].iloc[0]
                 plan = fila_plan["codigo_plan"]
-                _paso(3, "Kilometraje actual")
-                km_actual = st.number_input("Kilometraje actual", min_value=0, step=1000, value=0,
-                                            label_visibility="collapsed",
-                                            help="Opcional: resalta el próximo mantenimiento.")
-                _paso(4, "Precios a")
-                nivel = st.segmented_control("Precios", ["PVP", "PVC"], default="PVP",
-                                             label_visibility="collapsed") or "PVP"
-    with der:
-        if not plan:
-            st.markdown('<div class="pm-card pm-vacio"><h3>Seleccione un modelo</h3>'
-                        'Luego revise sus mantenimientos por kilometraje.</div>', unsafe_allow_html=True)
-            return
-        res = resumen_plan(datos, plan)
-        if res.empty:
-            st.warning("Este plan no tiene ítems asignados.")
-            return
-        kms = res["km"].tolist()
-        prox = next((k for k in kms if k * 1000 > km_actual), None) if km_actual else None
-        st.markdown(
-            f'<div class="pm-card"><div class="pm-head"><div><div class="pm-modelo">{modelo}</div>'
-            f'<div class="pm-version">{etiqueta}</div><span class="pm-chip">{plan}</span>'
-            f'<span class="pm-chip gris">Vigencia {fila_plan["vigencia"]}</span></div>'
-            f'<div class="pm-kpis"><div class="pm-kpi"><small>Mantenimientos</small><b>{len(res)}</b></div>'
-            f'<div class="pm-kpi"><small>Cobertura</small><b>{km_txt(kms[-1])}</b></div>'
-            f'<div class="pm-kpi"><small>Plan completo {nivel}</small><b>{dinero(res[f"Total {nivel}"].sum())}</b></div>'
-            f'</div></div></div>', unsafe_allow_html=True)
+            else:
+                st.selectbox("Versión", [], placeholder="Primero elija el modelo", disabled=True,
+                             label_visibility="collapsed")
+        with c3:
+            _paso(3, "Kilometraje actual")
+            km_actual = st.number_input("Kilometraje actual", min_value=0, step=1000, value=0,
+                                        label_visibility="collapsed", disabled=not plan,
+                                        help=f"Marca automáticamente el mantenimiento que le corresponde "
+                                             f"(con un margen de {MARGEN_KM:,} km).".replace(",", "."))
+        with c4:
+            _paso(4, "Precios a")
+            nivel = st.segmented_control("Precios", ["PVP", "PVC"], default="PVP",
+                                         label_visibility="collapsed") or "PVP"
+    st.write("")
+    if not plan:
+        st.markdown('<div class="pm-card pm-vacio"><h3>Seleccione un modelo</h3>'
+                    'Luego revise sus mantenimientos, actividades y precios por kilometraje.</div>',
+                    unsafe_allow_html=True)
+        return
+    res = resumen_plan(datos, plan)
+    if res.empty:
+        st.warning("Este plan no tiene ítems asignados.")
+        return
+    kms = res["km"].tolist()
+    prox = next((k for k in kms if k * 1000 + MARGEN_KM > km_actual), None) if km_actual else None
+    st.markdown(
+        f'<div class="pm-card"><div class="pm-head"><div><div class="pm-modelo">{modelo}</div>'
+        f'<div class="pm-version">{etiqueta}</div><span class="pm-chip">{plan}</span>'
+        f'<span class="pm-chip gris">Vigencia {fila_plan["vigencia"]}</span></div>'
+        f'<div class="pm-kpis"><div class="pm-kpi"><small>Mantenimientos</small><b>{len(res)}</b></div>'
+        f'<div class="pm-kpi"><small>Cobertura</small><b>{km_txt(kms[-1])}</b></div>'
+        f'<div class="pm-kpi"><small>Plan completo {nivel}</small><b>{dinero(res[f"Total {nivel}"].sum())}</b></div>'
+        f'</div></div></div>', unsafe_allow_html=True)
+    st.write("")
+    st.markdown("**Elija el mantenimiento**")
+    defecto = prox if prox in kms else kms[0]
+    if km_actual and prox is None:
+        st.info(f"El vehículo ya superó el último mantenimiento del plan ({km_txt(kms[-1])}).")
+    k = st.pills("Mantenimiento", kms, default=defecto, format_func=lambda x: f"{x:,}".replace(",", ".") + "K",
+                 key=f"pills_{plan}_{prox}", label_visibility="collapsed") or defecto
+    fila = res[res["km"] == k].iloc[0].to_dict()
+    hora = datos["param"]["hora_pvp"] if nivel == "PVP" else datos["param"]["hora_pvc"]
+    t1, t2, t3 = st.tabs(["🧰 Repuestos y precios", "📋 Actividades", "🗓️ Plan completo"])
+    with t1:
+        st.markdown(html_detalle(detalle_mantenimiento(datos, plan, k), fila, k, nivel, k == prox, hora),
+                    unsafe_allow_html=True)
+    with t2:
+        st.markdown(html_actividades(actividades(datos, plan, k), k, k == prox), unsafe_allow_html=True)
+    with t3:
+        st.markdown("**Actividades por kilometraje**")
+        st.markdown(html_matriz(datos, plan, res, k, prox), unsafe_allow_html=True)
         st.write("")
-        st.markdown("**Elija el mantenimiento**")
-        defecto = prox if prox in kms else kms[0]
-        k = st.pills("Mantenimiento", kms, default=defecto, format_func=lambda x: f"{x:,}".replace(",", ".") + "K",
-                     key=f"pills_{plan}", label_visibility="collapsed") or defecto
-        fila = res[res["km"] == k].iloc[0].to_dict()
-        hora = datos["param"]["hora_pvp"] if nivel == "PVP" else datos["param"]["hora_pvc"]
-        t1, t2, t3 = st.tabs(["🧰 Repuestos y precios", "📋 Actividades", "🗓️ Plan completo"])
-        with t1:
-            st.markdown(html_detalle(detalle_mantenimiento(datos, plan, k), fila, k, nivel, k == prox, hora),
-                        unsafe_allow_html=True)
-        with t2:
-            st.markdown(html_actividades(actividades(datos, plan, k), k, k == prox), unsafe_allow_html=True)
-        with t3:
-            st.markdown("**Actividades por kilometraje**")
-            st.markdown(html_matriz(datos, plan, res, k, prox), unsafe_allow_html=True)
-            st.write("")
-            st.markdown(f"**Costos por kilometraje ({nivel})**")
-            st.markdown(html_resumen(res, nivel, k, prox), unsafe_allow_html=True)
-        st.write("")
-        st.download_button("⬇️ Descargar este plan en Excel", excel_resumen(datos, plan),
-                           file_name=f"Plan_{plan}.xlsx", use_container_width=True)
+        st.markdown(f"**Costos por kilometraje ({nivel})**")
+        st.markdown(html_resumen(res, nivel, k, prox), unsafe_allow_html=True)
+    st.write("")
+    st.download_button("⬇️ Descargar este plan en Excel", excel_resumen(datos, plan),
+                       file_name=f"Plan_{plan}.xlsx", use_container_width=True)
 
 
 def pm_descargas(datos):
