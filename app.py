@@ -21,7 +21,7 @@ ROLES = ["Administrador", "Jefe de taller"]
 COLUMNAS_USUARIO = ["usuario", "nombre", "rol", "agencia", "activo", "salt", "hash", "creado", "actualizado",
                     "codigo_hash", "codigo_expira", "codigo_intentos"]
 MINUTOS_CODIGO = 15
-AZUL, NAVY, NARANJA = "#1F6FD1", "#05141F", "#F28C28"
+AZUL, NAVY, NARANJA, TURQUESA = "#1F6FD1", "#05141F", "#F28C28", "#14C3B4"
 
 st.set_page_config(page_title="Smart Service 360°", page_icon="🔧", layout="wide")
 st.markdown(
@@ -195,7 +195,7 @@ def _fondo_svg() -> str:
     anillos = "".join(
         f'<circle cx="1400" cy="900" r="{r}" fill="none" stroke="#ffffff" stroke-opacity="{o}" stroke-width="1"/>'
         for r, o in [(150, .10), (205, .07), (260, .05), (315, .035)])
-    arco = ('<path d="M 1400 695 A 205 205 0 1 1 1195.5 915" fill="none" stroke="#F28C28" stroke-opacity=".6" '
+    arco = ('<path d="M 1400 695 A 205 205 0 1 1 1195.5 915" fill="none" stroke="#14C3B4" stroke-opacity=".7" '
             'stroke-width="3" stroke-linecap="round"/>')
     svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000" viewBox="0 0 1600 1000">'
            f'{anillos}{arco}{"".join(ondas)}</svg>')
@@ -216,7 +216,7 @@ def _estilo_login():
                      letter-spacing: 2px; padding: 6px 14px; border-radius: 30px; text-transform: uppercase; }}
         .hero-t1 {{ color: #fff; font-size: 3.6rem; font-weight: 800; line-height: 1.02; margin-top: 22px; }}
         .hero-t2 {{ font-size: 5.2rem; font-weight: 800; line-height: 1;
-                   background: linear-gradient(90deg, #F28C28, #FFC27A); -webkit-background-clip: text;
+                   background: linear-gradient(90deg, #14C3B4, #7FEADF); -webkit-background-clip: text;
                    background-clip: text; color: transparent; }}
         .hero-txt {{ color: #c6d2de; font-size: 1.15rem; line-height: 1.6; max-width: 480px; margin-top: 16px; }}
         .hero-feat {{ display: flex; gap: 10px; flex-wrap: wrap; margin-top: 26px; }}
@@ -398,6 +398,8 @@ def menu_lateral():
         [data-testid="stSidebar"] * {{ color: #e8eef4; }}
         [data-testid="stSidebar"] .stButton button {{ background: transparent; border: none; justify-content: flex-start;
             text-align: left; padding: .55rem .8rem; border-radius: 10px; font-size: 1rem; }}
+        [data-testid="stSidebar"] .stButton button > div {{ justify-content: flex-start; width: 100%; }}
+        [data-testid="stSidebar"] .stButton button p {{ text-align: left; width: 100%; }}
         [data-testid="stSidebar"] .stButton button:hover {{ background: rgba(255,255,255,.08); }}
         [data-testid="stSidebar"] .stButton button[kind="primary"] {{ background: rgba(255,255,255,.14) !important;
             border: none !important; font-weight: 700; }}
@@ -409,9 +411,10 @@ def menu_lateral():
     u = st.session_state.user
     actual = st.session_state.get("pagina", "inicio")
     with st.sidebar:
-        st.markdown(f'{logo_html(34)}<div style="font-weight:800;font-size:1.25rem;margin:-6px 0 0 2px">'
-                    f'Smart Service <span style="color:{NARANJA}">360°</span></div>'
-                    f'<div class="sb-user">{u["nombre"]} · {u["rol"]}</div>', unsafe_allow_html=True)
+        st.markdown(f'<div style="text-align:center">{logo_html(34)}<div style="font-weight:800;font-size:1.25rem;'
+                    f'margin-top:-6px">Smart Service <span style="color:{TURQUESA}">360°</span></div>'
+                    f'<div class="sb-user" style="margin-left:0">{u["nombre"]} · {u["rol"]}</div></div>',
+                    unsafe_allow_html=True)
         st.markdown('<div class="sb-sec">MENÚ</div>', unsafe_allow_html=True)
         if st.button("🏠  Inicio", use_container_width=True, key="sb_inicio"):
             st.session_state.pagina = "inicio"
@@ -902,51 +905,150 @@ def _fmt_dinero(df, cols):
     return {c: st.column_config.NumberColumn(c, format="$ %.2f") for c in cols if c in df.columns}
 
 
+def dinero(v: float) -> str:
+    return "$ " + f"{v:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def num_es(v: float) -> str:
+    return f"{v:g}".replace(".", ",")
+
+
+CSS_PLANES = """
+<style>
+.pm-card { background:#fff; border:1px solid #E6E9EE; border-radius:18px; padding:22px 24px; box-shadow:0 4px 18px rgba(5,20,31,.06); }
+.pm-head { display:flex; justify-content:space-between; align-items:flex-start; gap:16px; flex-wrap:wrap; }
+.pm-modelo { font-size:1.7rem; font-weight:800; color:#05141F; line-height:1.1; }
+.pm-version { color:#5b6270; font-size:1.05rem; margin-top:4px; }
+.pm-chip { display:inline-block; background:#EEF4FD; color:#1F6FD1; border-radius:20px; padding:4px 12px; font-size:.85rem; margin:8px 6px 0 0; font-weight:600; }
+.pm-chip.gris { background:#F2F4F7; color:#5b6270; }
+.pm-kpis { display:flex; gap:12px; flex-wrap:wrap; }
+.pm-kpi { background:#F7F9FC; border-radius:14px; padding:10px 16px; min-width:120px; }
+.pm-kpi small { color:#6b7280; display:block; font-size:.8rem; }
+.pm-kpi b { color:#05141F; font-size:1.25rem; }
+.pm-det-tit { display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; }
+.pm-det-tit h3 { margin:0; color:#05141F; font-size:1.35rem; }
+.pm-badge { background:#F28C28; color:#fff; border-radius:20px; padding:4px 12px; font-size:.8rem; font-weight:700; }
+.pm-item { display:flex; justify-content:space-between; align-items:center; padding:12px 0; border-bottom:1px solid #EEF0F3; gap:12px; }
+.pm-item:last-child { border-bottom:none; }
+.pm-item .d { font-weight:600; color:#1f2937; }
+.pm-item .c { color:#8a919c; font-size:.82rem; }
+.pm-item > div:first-child { flex:1; }
+.pm-item .q { color:#5b6270; font-size:.9rem; white-space:nowrap; min-width:120px; text-align:right; }
+.pm-item .p { font-weight:700; color:#05141F; white-space:nowrap; text-align:right; min-width:96px; }
+.pm-mo { background:#F7F9FC; border-radius:12px; padding:12px 14px; display:flex; justify-content:space-between; margin-top:10px; }
+.pm-total { background:#05141F; color:#fff; border-radius:14px; padding:16px 18px; display:flex; justify-content:space-between;
+            align-items:center; margin-top:12px; }
+.pm-total small { color:#b9c6d3; display:block; }
+.pm-total b { font-size:1.9rem; color:#fff; }
+.pm-total .alt { text-align:right; color:#b9c6d3; font-size:.9rem; }
+.pm-vacio { text-align:center; padding:50px 10px; color:#6b7280; }
+.pm-vacio h3 { color:#05141F; margin-bottom:6px; }
+.pm-tabla { width:100%; border-collapse:collapse; font-size:.92rem; }
+.pm-tabla th { text-align:right; color:#6b7280; font-weight:600; padding:8px 10px; border-bottom:2px solid #E6E9EE; }
+.pm-tabla th:first-child, .pm-tabla td:first-child { text-align:left; }
+.pm-tabla td { text-align:right; padding:8px 10px; border-bottom:1px solid #F0F2F5; }
+.pm-tabla tr.sel td { background:#EEF4FD; font-weight:700; }
+.pm-tabla tr.prox td:first-child::after { content:" · próximo"; color:#F28C28; font-weight:700; }
+.st-key-pm_sel { background:#fff; border:1px solid #E6E9EE; border-radius:18px; padding:20px 20px 8px 20px;
+                 box-shadow:0 4px 18px rgba(5,20,31,.06); }
+.pm-paso { display:flex; align-items:center; gap:10px; font-weight:700; color:#05141F; margin:6px 0 4px 0; }
+.pm-paso span { background:#05141F; color:#fff; width:28px; height:28px; border-radius:50%; display:inline-flex;
+                align-items:center; justify-content:center; font-size:.9rem; }
+div[data-testid="stPills"] button { border-radius:20px !important; }
+</style>
+"""
+
+
+def _paso(n, texto):
+    st.markdown(f'<div class="pm-paso"><span>{n}</span>{texto}</div>', unsafe_allow_html=True)
+
+
+def html_detalle(det: pd.DataFrame, fila: dict, k: int, nivel: str, proximo: bool, hora: float) -> str:
+    col_u, col_s = ("PVP unit.", "Subtotal PVP") if nivel == "PVP" else ("PVC unit.", "Subtotal PVC")
+    otro = "PVC" if nivel == "PVP" else "PVP"
+    items = "".join(
+        f'<div class="pm-item"><div><div class="d">{r["Descripción"]}</div><div class="c">{r["Código"]}</div></div>'
+        f'<div class="q">{num_es(r["Cantidad"])} × {dinero(r[col_u])}</div><div class="p">{dinero(r[col_s])}</div></div>'
+        for _, r in det.iterrows())
+    badge = '<span class="pm-badge">Próximo mantenimiento</span>' if proximo else ""
+    return (f'<div class="pm-card"><div class="pm-det-tit"><h3>🔧 Mantenimiento {km_txt(k)}</h3>{badge}</div>'
+            f'<div class="c" style="color:#8a919c;font-size:.9rem;margin-bottom:6px">{len(det)} ítems · precios a {nivel}</div>'
+            f'{items}'
+            f'<div class="pm-mo"><span>🛠️ Mano de obra · {num_es(fila["Horas MO"])} h × {dinero(hora)}</span>'
+            f'<b>{dinero(fila[f"MO {nivel}"])}</b></div>'
+            f'<div class="pm-total"><div><small>Total mantenimiento ({nivel})</small><b>{dinero(fila[f"Total {nivel}"])}</b></div>'
+            f'<div class="alt">Repuestos {dinero(fila[f"Repuestos {nivel}"])}<br>Total {otro}: '
+            f'{dinero(fila[f"Total {otro}"])}</div></div></div>')
+
+
+def html_resumen(res: pd.DataFrame, nivel: str, sel: int, prox) -> str:
+    filas = "".join(
+        f'<tr class="{"sel" if r["km"] == sel else ""} {"prox" if r["km"] == prox else ""}"><td>{r["Kilometraje"]}</td>'
+        f'<td>{r["Ítems"]}</td><td>{num_es(r["Horas MO"])} h</td><td>{dinero(r[f"Repuestos {nivel}"])}</td>'
+        f'<td>{dinero(r[f"MO {nivel}"])}</td><td><b>{dinero(r[f"Total {nivel}"])}</b></td></tr>'
+        for _, r in res.iterrows())
+    return (f'<table class="pm-tabla"><tr><th>Kilometraje</th><th>Ítems</th><th>Mano de obra</th><th>Repuestos</th>'
+            f'<th>MO</th><th>Total {nivel}</th></tr>{filas}</table>')
+
+
 def pm_revisar(datos):
+    st.markdown(CSS_PLANES, unsafe_allow_html=True)
     planes = datos["planes"]
     if planes.empty:
         st.info("Todavía no hay planes cargados. Un administrador debe importar el Tablero de Precios "
                 "en la pestaña «Importar».")
         return
-    izq, der = st.columns([1, 2.3])
-    with izq.container(border=True):
-        st.markdown("**① Seleccione el modelo**")
-        modelos = sorted(planes["modelo"].unique())
-        modelo = st.selectbox("Modelo", modelos, index=None, placeholder="Seleccione modelo",
-                              label_visibility="collapsed")
-        plan = None
-        if modelo:
-            vers = planes[planes["modelo"] == modelo]
-            st.markdown("**② Seleccione la versión**")
-            etiqueta = st.selectbox("Versión", vers["descripcion"].tolist(), label_visibility="collapsed")
-            fila = vers[vers["descripcion"] == etiqueta].iloc[0]
-            plan = fila["codigo_plan"]
-            st.caption(f"Código de plan: **{plan}**  \nVigencia: {fila['vigencia']}")
+    izq, der = st.columns([1, 2.4], gap="large")
+    with izq:
+        with st.container(key="pm_sel"):
+            _paso(1, "Seleccione el modelo")
+            modelo = st.selectbox("Modelo", sorted(planes["modelo"].unique()), index=None,
+                                  placeholder="Seleccione modelo", label_visibility="collapsed")
+            plan = None
+            if modelo:
+                vers = planes[planes["modelo"] == modelo]
+                _paso(2, "Seleccione la versión")
+                etiqueta = st.selectbox("Versión", vers["descripcion"].tolist(), label_visibility="collapsed")
+                fila_plan = vers[vers["descripcion"] == etiqueta].iloc[0]
+                plan = fila_plan["codigo_plan"]
+                _paso(3, "Kilometraje actual")
+                km_actual = st.number_input("Kilometraje actual", min_value=0, step=1000, value=0,
+                                            label_visibility="collapsed",
+                                            help="Opcional: resalta el próximo mantenimiento.")
+                _paso(4, "Precios a")
+                nivel = st.segmented_control("Precios", ["PVP", "PVC"], default="PVP",
+                                             label_visibility="collapsed") or "PVP"
     with der:
         if not plan:
-            with st.container(border=True):
-                st.markdown("### Seleccione un modelo\nLuego revise sus mantenimientos por kilometraje.")
+            st.markdown('<div class="pm-card pm-vacio"><h3>Seleccione un modelo</h3>'
+                        'Luego revise sus mantenimientos por kilometraje.</div>', unsafe_allow_html=True)
             return
         res = resumen_plan(datos, plan)
         if res.empty:
             st.warning("Este plan no tiene ítems asignados.")
             return
-        a, b, c = st.columns(3)
-        a.metric("Mantenimientos", len(res))
-        b.metric("Hasta", res["Kilometraje"].iloc[-1])
-        c.metric("Total plan PVP", f"$ {res['Total PVP'].sum():,.2f}")
-        st.markdown("**Resumen por kilometraje**")
-        st.dataframe(res.drop(columns="km"), hide_index=True, use_container_width=True,
-                     column_config=_fmt_dinero(res, ["Repuestos PVP", "MO PVP", "Total PVP", "Repuestos PVC",
-                                                     "MO PVC", "Total PVC"]))
-        st.markdown("**Detalle de un mantenimiento**")
-        k = st.selectbox("Kilometraje", res["km"].tolist(), format_func=km_txt)
-        det = detalle_mantenimiento(datos, plan, k)
-        st.dataframe(det, hide_index=True, use_container_width=True,
-                     column_config=_fmt_dinero(det, ["PVP unit.", "Subtotal PVP", "PVC unit.", "Subtotal PVC"]))
-        fr = res[res["km"] == k].iloc[0]
-        st.markdown(f"Mano de obra: **{fr['Horas MO']} h** · Total PVP **$ {fr['Total PVP']:,.2f}** · "
-                    f"Total PVC **$ {fr['Total PVC']:,.2f}**")
+        kms = res["km"].tolist()
+        prox = next((k for k in kms if k * 1000 > km_actual), None) if km_actual else None
+        st.markdown(
+            f'<div class="pm-card"><div class="pm-head"><div><div class="pm-modelo">{modelo}</div>'
+            f'<div class="pm-version">{etiqueta}</div><span class="pm-chip">{plan}</span>'
+            f'<span class="pm-chip gris">Vigencia {fila_plan["vigencia"]}</span></div>'
+            f'<div class="pm-kpis"><div class="pm-kpi"><small>Mantenimientos</small><b>{len(res)}</b></div>'
+            f'<div class="pm-kpi"><small>Cobertura</small><b>{km_txt(kms[-1])}</b></div>'
+            f'<div class="pm-kpi"><small>Plan completo {nivel}</small><b>{dinero(res[f"Total {nivel}"].sum())}</b></div>'
+            f'</div></div></div>', unsafe_allow_html=True)
+        st.write("")
+        st.markdown("**Elija el mantenimiento**")
+        defecto = prox if prox in kms else kms[0]
+        k = st.pills("Mantenimiento", kms, default=defecto, format_func=lambda x: f"{x:,}".replace(",", ".") + "K",
+                     key=f"pills_{plan}", label_visibility="collapsed") or defecto
+        fila = res[res["km"] == k].iloc[0].to_dict()
+        hora = datos["param"]["hora_pvp"] if nivel == "PVP" else datos["param"]["hora_pvc"]
+        st.markdown(html_detalle(detalle_mantenimiento(datos, plan, k), fila, k, nivel, k == prox, hora),
+                    unsafe_allow_html=True)
+        st.write("")
+        with st.expander("📋 Ver todos los mantenimientos del plan"):
+            st.markdown(html_resumen(res, nivel, k, prox), unsafe_allow_html=True)
         st.download_button("⬇️ Descargar este plan en Excel", excel_resumen(datos, plan),
                            file_name=f"Plan_{plan}.xlsx", use_container_width=True)
 
