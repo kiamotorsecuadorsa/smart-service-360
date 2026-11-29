@@ -1278,7 +1278,7 @@ def pm_descargas(datos):
         if st.session_state.get("dl_tempario"):
             st.download_button("⬇️ Descargar Tempario.xlsx", st.session_state.dl_tempario, type="primary",
                                file_name=f"Temparios_{datetime.now(ZONA):%d-%m-%Y}.xlsx", use_container_width=True)
-        dif = versiones_distintas(datos)
+        dif = versiones_distintas(datos) if st.session_state.user["rol"] == "Administrador" else []
         if dif:
             with st.expander(f"ℹ️ {len(dif)} modelos tienen versiones con horas distintas"):
                 st.caption("El Tempario tiene una sola columna por modelo; se usa el menor tiempo de sus versiones "
