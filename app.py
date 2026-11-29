@@ -19,7 +19,7 @@ BASE = Path(__file__).parent
 ZONA = timezone(timedelta(hours=-5), "America/Guayaquil")
 ROLES = ["Administrador", "Jefe de taller"]
 COLUMNAS_USUARIO = ["usuario", "nombre", "rol", "agencia", "activo", "salt", "hash", "creado", "actualizado",
-                    "codigo_hash", "codigo_expira", "codigo_intentos"]
+                    "codigo_hash", "codigo_expira", "codigo_intentos", "edita_planes"]
 MINUTOS_CODIGO = 15
 AZUL, NAVY, NARANJA, TURQUESA = "#1F6FD1", "#05141F", "#F28C28", "#14C3B4"
 
@@ -331,7 +331,7 @@ def _confirmar_codigo(correo: str, codigo: str, nueva: str) -> str | None:
     intentos = int(df.loc[i, "codigo_intentos"] or 0)
     vencido = datetime.now(ZONA).strftime("%Y-%m-%d %H:%M") > df.loc[i, "codigo_expira"]
     if vencido or intentos >= 5:
-        df.loc[i, ["codigo_hash", "codigo_expira", "codigo_intentos"]] = ["", "", ""]
+        df.loc[i, ["codigo_hash", "codigo_expira", "codigo_intentos", "edita_planes"]] = ["", "", ""]
         guardar_usuarios(df)
         return "El código venció o superó los intentos permitidos. Solicite uno nuevo."
     _, h = hash_clave(codigo.strip(), df.loc[i, "salt"])
@@ -340,7 +340,7 @@ def _confirmar_codigo(correo: str, codigo: str, nueva: str) -> str | None:
         guardar_usuarios(df)
         return "Código incorrecto."
     df.loc[i, ["salt", "hash"]] = hash_clave(nueva)
-    df.loc[i, ["codigo_hash", "codigo_expira", "codigo_intentos"]] = ["", "", ""]
+    df.loc[i, ["codigo_hash", "codigo_expira", "codigo_intentos", "edita_planes"]] = ["", "", ""]
     df.loc[i, "actualizado"] = ahora()
     guardar_usuarios(df)
     return None
@@ -529,8 +529,11 @@ def pagina_usuarios():
     if df.empty:
         st.info("No hay usuarios todavía.")
         return
-    st.dataframe(df[["usuario", "nombre", "rol", "agencia", "activo", "creado", "actualizado"]],
-                 hide_index=True, use_container_width=True)
+    vista = df.assign(edita_planes=df.apply(
+        lambda r: "SÍ" if r["rol"] == "Administrador" or str(r["edita_planes"]).upper() == "SI" else "NO", axis=1))
+    st.dataframe(vista[["usuario", "nombre", "rol", "agencia", "activo", "edita_planes", "creado", "actualizado"]],
+                 hide_index=True, use_container_width=True,
+                 column_config={"edita_planes": st.column_config.TextColumn("Crea/edita planes")})
 
     st.subheader("Gestionar un usuario")
     sel = st.selectbox("Usuario", df["usuario"].tolist(), index=None, placeholder="Seleccione…")
@@ -555,6 +558,18 @@ def pagina_usuarios():
             st.rerun()
         if es_yo:
             st.caption("No puede desactivar su propio usuario.")
+        if df.loc[i, "rol"] == "Administrador":
+            st.caption("🔧 Los administradores siempre pueden crear y editar planes de mantenimiento.")
+        else:
+            tiene = str(df.loc[i, "edita_planes"]).upper() == "SI"
+            if st.button("🔧 Quitar permiso para crear y editar planes" if tiene else
+                         "🔧 Dar permiso para crear y editar planes", use_container_width=True):
+                df.loc[i, "edita_planes"] = "NO" if tiene else "SI"
+                df.loc[i, "actualizado"] = ahora()
+                guardar_usuarios(df)
+                st.session_state.aviso = (f"Permiso para crear/editar planes {'retirado a' if tiene else 'otorgado a'} "
+                                          f"**{sel}**.")
+                st.rerun()
 
 
 # ---------------------------------------------------------------------------
@@ -568,12 +583,13 @@ from copy import copy
 KMS = [5 * i for i in range(1, 41)]                      # en miles: 5, 10, ... 200
 KCOLS = [f"k{k}" for k in KMS]
 COLS_PARTES = ["codigo", "catalogo", "descripcion", "pvp", "pvc", "nombre_sap"]
-COLS_PLANES = ["codigo_plan", "descripcion", "modelo", "codigo_tempario", "nombre_tempario", "vigencia"]
+COLS_PLANES = ["codigo_plan", "descripcion", "modelo", "codigo_tempario", "nombre_tempario", "vigencia", "segmento",
+               "notas_fabrica"]
 COLS_RECETAS = ["codigo_plan", "item", "cantidad", "reembolso", "es_insumo", "tipo_bodega", "tiempo_mo",
                 "vigencia"] + KCOLS
 PLANTILLA_RECETAS = BASE / "plantilla_recetas.xlsx"
 PLANTILLA_TEMPARIO = BASE / "plantilla_tempario.xlsx"
-HOJAS_PM = ["PM_Partes", "PM_Planes", "PM_Recetas", "PM_Param", "PM_Historial"]
+HOJAS_PM = ["PM_Partes", "PM_Planes", "PM_Recetas", "PM_Param", "PM_Historial", "PM_Fabrica"]
 
 
 def km_codigo(k: int) -> str:
@@ -623,11 +639,16 @@ def pm_datos() -> dict:
     rec = d["PM_Recetas"].reindex(columns=COLS_RECETAS).fillna("")
     for c in ["cantidad", "tiempo_mo"]:
         rec[c] = rec[c].map(a_num)
+    # ítems escritos con distinta mayúscula/minúscula que en el maestro (ej. K_NPNFLUIDOPSFIII-s → -S)
+    maestro = {c.upper(): c for c in partes["codigo"]}
+    validos = set(partes["codigo"])
+    rec["item"] = rec["item"].map(lambda c: c if c in validos else maestro.get(str(c).upper(), c))
     param = {"hora_pvp": 39.0, "hora_pvc": 39.0}
     if not d["PM_Param"].empty:
         for _, r in d["PM_Param"].iterrows():
             param[r.iloc[0]] = a_num(r.iloc[1], param.get(r.iloc[0], 0))
-    return {"partes": partes, "planes": planes, "recetas": rec, "param": param}
+    fab = d["PM_Fabrica"].reindex(columns=COLS_FABRICA).fillna("")
+    return {"partes": partes, "planes": planes, "recetas": rec, "param": param, "fabrica": fab}
 
 
 def registrar(accion: str):
@@ -821,13 +842,10 @@ def generar_recetas(datos) -> bytes:
     rec = datos["recetas"]
     orden = {c: i for i, c in enumerate(datos["planes"]["codigo_plan"])}
     rec = rec.assign(_o=rec["codigo_plan"].map(orden).fillna(9999)).sort_values("_o", kind="stable")
+    vig = dt.combine(datetime.now(ZONA).date(), dt.min.time())     # vigencia = fecha de descarga
     for i, (_, x) in enumerate(rec.iterrows(), start=3):
         item = x["item"]
         cat = str(p.loc[item, "catalogo"]) if item in p.index else item.split("_")[0]
-        try:
-            vig = dt.strptime(x["vigencia"][:10], "%Y-%m-%d")
-        except ValueError:
-            vig = x["vigencia"]
         valores = ["KIA", x["codigo_plan"], vig, cat, item.split("_", 1)[1] if "_" in item else item,
                    float(x["cantidad"]), x["reembolso"], x["es_insumo"], x["tipo_bodega"]]
         valores += ["SI" if x[f"k{k}"] == "SI" else None for k in KMS]
@@ -1309,6 +1327,10 @@ def pm_importar(datos):
                 st.write("• " + x)
     with st.expander("Ver planes detectados"):
         st.dataframe(planes, hide_index=True, use_container_width=True)
+    previos = datos["planes"].set_index("codigo_plan") if not datos["planes"].empty else None
+    if previos is not None:      # conservar segmento y notas de fábrica registrados en el sistema
+        for c in ["segmento", "notas_fabrica"]:
+            planes[c] = planes["codigo_plan"].map(lambda p: previos[c].get(p, "") if c in previos else "")
     ok = st.checkbox("Confirmo que quiero reemplazar los datos actuales con este archivo")
     if st.button("Importar", type="primary", disabled=not ok):
         with st.spinner("Guardando… puede tardar un minuto"):
@@ -1321,10 +1343,542 @@ def pm_importar(datos):
         st.rerun()
 
 
+# ---------- creación y edición de planes ----------
+import unicodedata
+from collections import Counter
+
+# Segmentos (definidos por AEKIA) y tiempo objetivo de MO por kilometraje (en miles de km)
+SEGMENTOS = ["A", "B", "C", "EV"]
+OBJETIVO_SEGMENTO = {"A": {10: 1.7}, "B": {10: 2.0}, "C": {10: 3.0}, "EV": {10: 1.9, 20: 3.2, 100: 4.5}}
+SEGMENTO_POR_TEMPARIO = {
+    "AB": "A", "QY": "A", "JA": "A", "SC": "A",
+    "BDM": "B", "BL7": "B", "YBCUV": "B", "SP2I": "B", "SP2C": "B", "SP3": "B", "KY": "B",
+    "NQ5 MT": "C", "NQ5 AT": "C", "NQ5 AT 4x4": "C", "QL": "C", "DEHEV": "C", "MQ4": "C", "SL": "C", "KA4": "C",
+    "CK": "C", "DL3HEV": "C", "TK": "C", "SG2HEV": "C", "MQ4HEV": "C", "KA4HEV": "C",
+}
+
+# Tiempos por operación (archivo «Códigos de operación y tempario», hoja Tiempos 9.4).
+# (patrón sobre la descripción del repuesto, operación, horas por segmento). El primero que coincide gana.
+OPERACIONES = [
+    (r"NPNINSUMOS|INSUMOS MANTENIMIENTO", "Rutina: alinear, balancear, diagnóstico, batería, luces, suspensión",
+     {"A": .6, "B": .6, "C": 1.0, "EV": 1.55}),
+    (r"FILTRO DE ACEITE", "Cambiar filtro aceite motor", {"A": .15, "B": .15, "C": .2}),
+    (r"FILTRO DE AIRE", "Cambiar filtro aire motor", {"A": .15, "B": .15, "C": .2}),
+    (r"FILTRO DE PARTICULAS|FILTRO.*\bA/?C\b|CABINA", "Cambiar filtro ventilación y AC",
+     {"A": .2, "B": .2, "C": .3, "EV": .2}),
+    (r"FILTRO DE COMBUSTIBLE", "Cambiar filtro combustible", {"A": .65, "B": .65, "C": .65}),
+    (r"REDUCTOR", "Cambiar líquido conjunto reductor", {"EV": .3}),
+    (r"CAJA MANUAL", "Cambiar aceite transmisión manual", {"A": .2, "B": .2, "C": .25}),
+    (r"CAJA AUTOMATICA|SP-IV|DCTF", "Cambiar aceite transmisión automática", {"A": .3, "B": .3, "C": .4, "EV": .3}),
+    (r"^ACEITE\b(?!.*(DIFERENCIAL|TRANSFER|CVT|IVT))", "Cambiar aceite motor", {"A": .15, "B": .15, "C": .2}),
+    (r"CUERPO DE ACELERACION", "Limpiar cuerpo aceleración", {"A": .25, "B": .25, "C": .3}),
+    (r"PIEZAS DE FRENOS", "Limpiar, revisar y regular frenos", {"A": .3, "B": .3, "C": .4, "EV": .5}),
+    (r"LIMPIADOR SISTEMA DE COMBUSTIBLE", "Aplicar limpiador sistema combustible", {"A": .05, "B": .05, "C": .1}),
+    (r"ARANDELA", "Cambiar arandela tapón cárter", {"A": .1, "B": .1, "C": .15}),
+    (r"SILICON", "Lubricar cerraduras y bisagras", {"A": .05, "B": .05, "C": .15, "EV": .15}),
+    (r"BANDA DE ACCESORIOS", "Cambiar banda de accesorios y AC", {"A": .35, "B": .35, "C": .35}),
+    (r"BUJIA", "Cambiar bujías de encendido", {"A": .3, "B": .3, "C": .3}),
+    (r"LIQUIDO DE FRENOS", "Cambiar líquido frenos", {"A": .25, "B": .25, "C": .3, "EV": .8}),
+    (r"REFRIGERANTE", "Cambiar refrigerante", {"A": .35, "B": .35, "C": .35, "EV": 1.0}),
+]
+
+# Frecuencias de fábrica: componentes que se piden según el tipo de plan
+FAB_GENERAL_ICE = ["ACEITE Y FILTRO", "FILTRO AIRE MOTOR", "FILTRO COMBUSTIBLE", "BANDA ACCESORIOS", "BUJÍAS",
+                   "ACEITE MT", "ACEITE AT", "REFRIGERANTE", "FILTRO AC", "LÍQUIDO DE FRENOS"]
+FAB_GENERAL_HEV = ["REFRIGERANTE INVERSOR", "LUBRICANTE CONJUNTO REDUCTOR", "FLUIDO DE ACTUADOR", "ACEITE DCT"]
+FAB_SEVERA_ICE = ["ACEITE Y FILTRO", "FILTRO AIRE MOTOR", "BANDA ACCESORIOS", "BUJÍAS", "ACEITE MT", "ACEITE AT",
+                  "FILTRO AC"]
+FAB_GENERAL_EV = ["REFRIGERANTE", "ACEITE DE REDUCTOR", "FILTRO DE AC", "LÍQUIDO DE FRENOS"]
+FAB_SEVERA_EV = ["ACEITE DE REDUCTOR", "FILTRO DE AC"]
+CONDICIONES = ["General Market", "Severe Conditions"]
+COLS_FABRICA = ["codigo_plan", "condicion", "componente", "frecuencia"]
+FREC_VALIDA = re.compile(r"^(\d+|I\(\d+(-\d+)?\)|\d+\(\d+\)|NRS|NSR|-|\(\+\)F)$")
+INSUMO_FIJO = "N_NPNINSUMOS"
+
+
+def _h(v) -> str:
+    return f"{float(v):.2f}".replace(".", ",")
+
+
+def _sin_tildes(s) -> str:
+    s = unicodedata.normalize("NFKD", str(s or "")).encode("ascii", "ignore").decode()
+    return re.sub(r"\s+", " ", s.upper()).strip()
+
+
+def tipo_plan(codigo: str) -> str:
+    c = str(codigo).upper()
+    if "DSL" in c:
+        return "DSL"
+    if "HEV" in c:
+        return "HEV"
+    if re.search(r"EV\d", c):
+        return "EV"
+    return "GSL"
+
+
+def kms_del_plan(codigo: str) -> list:
+    """Los diésel van cada 5.000 km; gasolina, híbridos y eléctricos cada 10.000 km."""
+    return KMS if tipo_plan(codigo) == "DSL" else [k for k in KMS if k % 10 == 0]
+
+
+def componentes_fabrica(codigo: str, condicion: str) -> list:
+    tipo, es4x4 = tipo_plan(codigo), str(codigo).strip().endswith("44")
+    if tipo == "EV":
+        return FAB_GENERAL_EV if condicion == CONDICIONES[0] else FAB_SEVERA_EV
+    if condicion == CONDICIONES[0]:
+        lista = FAB_GENERAL_ICE + (FAB_GENERAL_HEV if tipo == "HEV" else [])
+    else:
+        lista = FAB_SEVERA_ICE + (["ACEITE DCT"] if tipo == "HEV" else [])
+    return lista + (["ACEITE DIFERENCIAL Y TRANSFER"] if es4x4 else [])
+
+
+def segmento_de(plan_row) -> str:
+    seg = str(plan_row.get("segmento", "") or "").strip()
+    if seg:
+        return seg
+    if tipo_plan(plan_row.get("codigo_plan", "")) == "EV":
+        return "EV"
+    return SEGMENTO_POR_TEMPARIO.get(str(plan_row.get("codigo_tempario", "")).strip(), "")
+
+
+def buscar_parte(datos, codigo: str):
+    """Devuelve (código tal como está en el maestro, fila) sin importar mayúsculas; (código, None) si no existe."""
+    codigo = str(codigo or "").strip()
+    p = datos["partes"]
+    idx = datos.get("_idx_partes")
+    if idx is None:
+        idx = {c.upper(): i for i, c in zip(p.index, p["codigo"])}
+        datos["_idx_partes"] = idx
+    i = idx.get(codigo.upper())
+    return (p.loc[i, "codigo"], p.loc[i]) if i is not None else (codigo, None)
+
+
+def _historico_tiempos(datos) -> dict:
+    """Tiempos usados hoy en el Tablero, agrupados por (segmento, descripción) y (segmento, tipo de repuesto)."""
+    if "_hist_t" in datos:
+        return datos["_hist_t"]
+    seg = {r["codigo_plan"]: segmento_de(r) for _, r in datos["planes"].iterrows()}
+    desc = dict(zip(datos["partes"]["codigo"], datos["partes"]["descripcion"]))
+    h = defaultdict(Counter)
+    for _, x in datos["recetas"].iterrows():
+        s, d = seg.get(x["codigo_plan"], ""), desc.get(x["item"], "")
+        t = round(float(x["tiempo_mo"]), 2)
+        for clave in [("d", s, _sin_tildes(d)), ("t", s, tipo_repuesto(x["item"], d)),
+                      ("d", "*", _sin_tildes(d)), ("t", "*", tipo_repuesto(x["item"], d))]:
+            h[clave][t] += 1
+    datos["_hist_t"] = h
+    return h
+
+
+def sugerir_tiempo(datos, codigo: str, descripcion: str, segmento: str):
+    """(horas sugeridas, de dónde sale). Primero la tabla de tiempos por segmento; si la operación no está,
+    el tiempo más usado en el Tablero para repuestos del mismo tipo y segmento."""
+    d = _sin_tildes(descripcion) or _sin_tildes(codigo)
+    if segmento:
+        for patron, op, tiempos in OPERACIONES:
+            if re.search(patron, d) or re.search(patron, _sin_tildes(codigo)):
+                if segmento in tiempos:
+                    return tiempos[segmento], f"Tabla de tiempos · {op}"
+                break
+    if not d or d == _sin_tildes(codigo):
+        return None, "Sin referencia (código no está en el maestro)"
+    h = _historico_tiempos(datos)
+    tipo = tipo_repuesto(codigo, descripcion)
+    for clave, txt in [(("d", segmento, d), "mismo repuesto"), (("t", segmento, tipo), "mismo tipo de repuesto")]:
+        if segmento and h.get(clave):
+            return h[clave].most_common(1)[0][0], f"Tablero actual · {txt}, segmento {segmento}"
+    for clave, txt in [(("d", "*", d), "mismo repuesto"), (("t", "*", tipo), "mismo tipo de repuesto")]:
+        if h.get(clave):
+            return h[clave].most_common(1)[0][0], f"Tablero actual · {txt}, otros segmentos"
+    return None, "Sin referencia"
+
+
+# ---------- permisos ----------
+def puede_editar_planes() -> bool:
+    u = st.session_state.user
+    if u.get("rol") == "Administrador":
+        return True
+    df = usuarios()
+    fila = df[df["usuario"] == u.get("usuario")]
+    return not fila.empty and str(fila.iloc[0].get("edita_planes", "")).upper() == "SI"
+
+
+# ---------- formulario de plan ----------
+CSS_FORM = """
+<style>
+[class*="st-key-pmf_"] { background:#fff; border:1px solid #E6E9EE; border-radius:18px; padding:16px 22px 10px 22px;
+                         box-shadow:0 4px 18px rgba(5,20,31,.06); margin-bottom:6px; }
+.pmf-tit { display:flex; align-items:center; gap:10px; font-weight:800; color:#05141F; font-size:1.12rem; margin:2px 0 2px 0; }
+.pmf-tit span { background:#05141F; color:#fff; width:30px; height:30px; border-radius:50%; display:inline-flex;
+                align-items:center; justify-content:center; font-size:.95rem; flex:none; }
+.pmf-sub { color:#6b7280; font-size:.9rem; margin:0 0 10px 40px; }
+.pmf-chip { display:inline-block; background:#E3F8F5; color:#0E9C90; border-radius:20px; padding:4px 12px;
+            font-size:.85rem; font-weight:700; margin:4px 6px 0 0; }
+.pmf-chip.azul { background:#EEF4FD; color:#1F6FD1; }
+.pmf-chip.gris { background:#F2F4F7; color:#5b6270; }
+.pmf-kpi { background:#F7F9FC; border-radius:14px; padding:10px 16px; }
+.pmf-kpi small { color:#6b7280; display:block; font-size:.8rem; }
+.pmf-kpi b { color:#05141F; font-size:1.2rem; }
+</style>
+"""
+
+
+def _titulo(n, texto, sub=""):
+    st.markdown(f'<div class="pmf-tit"><span>{n}</span>{texto}</div>'
+                + (f'<div class="pmf-sub">{sub}</div>' if sub else ""), unsafe_allow_html=True)
+
+
+def _columnas_tempario_actuales(datos) -> dict:
+    """{código de columna: (nombre, [versiones])} uniendo la plantilla del ERP y los planes del sistema."""
+    cols = {}
+    try:
+        for cod, nom, _ in _columnas_tempario():
+            cols[cod] = (nom, [])
+    except Exception:
+        pass
+    for _, p in datos["planes"].iterrows():
+        cod = str(p["codigo_tempario"]).strip()
+        if not cod:
+            continue
+        nom = cols.get(cod, (p["nombre_tempario"] or p["descripcion"], []))[0]
+        cols.setdefault(cod, (nom, []))
+        cols[cod] = (nom, cols[cod][1] + [p["descripcion"]])
+    return dict(sorted(cols.items(), key=lambda kv: kv[1][0].lower()))
+
+
+def _base_items(datos, plan: str | None) -> pd.DataFrame:
+    cols = ["item", "cantidad", "es_insumo", "tiempo_mo"] + KCOLS
+    if plan:
+        r = datos["recetas"][datos["recetas"]["codigo_plan"] == plan]
+        df = pd.DataFrame({"item": r["item"].values, "cantidad": r["cantidad"].astype(float).values,
+                           "es_insumo": (r["es_insumo"].str.upper() == "SI").values,
+                           "tiempo_mo": r["tiempo_mo"].astype(float).values})
+        for kc in KCOLS:
+            df[kc] = (r[kc] == "SI").values
+    else:
+        df = pd.DataFrame([{"item": INSUMO_FIJO, "cantidad": 1.0, "es_insumo": True, "tiempo_mo": None,
+                            **{kc: False for kc in KCOLS}}])
+    return df[cols].reset_index(drop=True)
+
+
+def _base_fabrica(datos, plan: str | None, codigo: str, condicion: str) -> pd.DataFrame:
+    fab = datos.get("fabrica", pd.DataFrame(columns=COLS_FABRICA))
+    if plan:
+        f = fab[(fab["codigo_plan"] == plan) & (fab["condicion"] == condicion)]
+        if not f.empty:
+            return f[["componente", "frecuencia"]].reset_index(drop=True)
+    return pd.DataFrame({"componente": componentes_fabrica(codigo, condicion), "frecuencia": ""})
+
+
+def _limpiar_estado(prefijo: str):
+    for k in [k for k in st.session_state if str(k).startswith(prefijo)]:
+        del st.session_state[k]
+
+
+def formulario_plan(datos, modo: str, plan: str | None = None, origen: str | None = None):
+    """modo = 'crear' o 'editar'. 'origen' = plan del que se copian repuestos y frecuencias al crear."""
+    st.markdown(CSS_FORM, unsafe_allow_html=True)
+    planes = datos["planes"]
+    fila = planes.set_index("codigo_plan").loc[plan].to_dict() if plan else {}
+    base_plan = plan or origen
+    pref = f"pmf{modo}_{plan or origen or 'vacio'}_"
+    hoy = datetime.now(ZONA)
+
+    # ① Datos del plan
+    with st.container(key=f"pmf_1_{modo}"):
+        _titulo(1, "Datos del plan", "Modelo, código, segmento y vigencia.")
+        a, b, c = st.columns([1.5, 1.2, 1.1], gap="medium")
+        desc = a.text_input("Modelo / versión *", value=fila.get("descripcion", ""), key=pref + "desc",
+                            placeholder="Ej. Seltos SP3 1.6 GDI HEV").strip()
+        if modo == "crear":
+            cod = b.text_input("Código del plan *", key=pref + "cod", placeholder="Ej. SP3HEV1600A42")
+            cod = re.sub(r"\s+", " ", cod.strip().upper())
+        else:
+            cod = plan
+            b.text_input("Código del plan", value=plan, disabled=True, key=pref + "cod_ro")
+        seg_actual = segmento_de({**fila, "codigo_plan": cod}) if (plan or cod) else ""
+        if modo == "crear" and origen and not seg_actual:
+            seg_actual = segmento_de(planes.set_index("codigo_plan").loc[origen].to_dict() | {"codigo_plan": cod})
+        with c:
+            segmento = st.segmented_control("Segmento *", SEGMENTOS, default=seg_actual or None, key=pref + "seg")
+        chips = []
+        if cod:
+            tipo = tipo_plan(cod)
+            paso = "5.000" if tipo == "DSL" else "10.000"
+            chips.append(f'<span class="pmf-chip azul">{tipo} · mantenimientos cada {paso} km</span>')
+        if segmento:
+            obj = " · ".join(f"{k}K: {_h(v)} h" for k, v in OBJETIVO_SEGMENTO[segmento].items())
+            chips.append(f'<span class="pmf-chip">Segmento {segmento} · tiempo objetivo {obj}</span>')
+        chips.append(f'<span class="pmf-chip gris">Vigencia: {hoy:%d/%m/%Y} · en el ERP sale la fecha de descarga</span>')
+        st.markdown("".join(chips), unsafe_allow_html=True)
+
+    # ② Columna del Tempario
+    cols_t = _columnas_tempario_actuales(datos)
+    with st.container(key=f"pmf_2_{modo}"):
+        _titulo(2, "Columna del Tempario",
+                "En el Tempario del ERP las versiones de un mismo modelo comparten una columna de horas. "
+                "Elija la columna existente o cree una nueva si es un modelo nuevo.")
+        NUEVA = "__nueva__"
+        if fila.get("codigo_tempario"):
+            sug_cod, sug_nom = fila["codigo_tempario"], fila.get("nombre_tempario", "")
+        elif desc or cod:
+            sug_cod, sug_nom = asignar_tempario(desc, cod, [(k, v[0], 0) for k, v in cols_t.items()])
+        else:
+            sug_cod, sug_nom = None, ""
+        opciones = list(cols_t) + [NUEVA]
+
+        def etiqueta(k):
+            if k == NUEVA:
+                return "➕ Crear una columna nueva"
+            nom, vers = cols_t[k]
+            return f"{k} · {nom}  ({len(vers)} {'versión' if len(vers) == 1 else 'versiones'})"
+
+        idx = opciones.index(sug_cod) if sug_cod in cols_t else (len(opciones) - 1 if sug_cod else None)
+        a, b, c = st.columns([1.6, 1, 1.2], gap="medium")
+        elegido = a.selectbox("Columna", opciones, index=idx, format_func=etiqueta, placeholder="Seleccione…",
+                              key=pref + f"temp_{sug_cod}")
+        if elegido == NUEVA:
+            t_cod = b.text_input("Código de la columna *", value=sug_cod or "", key=pref + f"tcod_{sug_cod}").strip()
+            t_nom = c.text_input("Nombre del modelo *", value=sug_nom, key=pref + f"tnom_{sug_cod}").strip()
+            if t_cod in cols_t:
+                st.warning(f"La columna {t_cod} ya existe: elíjala en la lista en lugar de crearla.")
+        elif elegido:
+            t_cod, t_nom = elegido, cols_t[elegido][0]
+            otras = [v for v in cols_t[elegido][1] if v != fila.get("descripcion")]
+            with b:
+                st.caption("Comparte la columna con: " + (", ".join(otras) if otras else "ninguna otra versión"))
+            if otras:
+                c.caption("Si las versiones tienen horas distintas, el Tempario usa el menor tiempo.")
+        else:
+            t_cod, t_nom = "", ""
+
+    # ③ Frecuencias de fábrica
+    with st.container(key=f"pmf_3_{modo}"):
+        _titulo(3, "Frecuencias de fábrica",
+                "Respaldo del plan de fábrica para justificar los ajustes. Se registran las dos condiciones.")
+        with st.popover("¿Cómo se escriben?"):
+            st.markdown("- **10** → cambiar cada 10.000 km\n- **I(30)** → inspeccionar cada 30.000 km\n"
+                        "- **I(90-30)** → primera inspección a 90.000 km y luego cada 30.000\n"
+                        "- **210(30)** → primer cambio a 210.000 km y luego cada 30.000\n"
+                        "- **NRS** → no requiere servicio · **-** → no aplica\n"
+                        "- **(+)F** → con más frecuencia (condiciones severas)")
+        clave_tipo = f"{tipo_plan(cod)}{'44' if cod.endswith('44') else ''}" if cod else "x"
+        fab_ed = {}
+        a, b = st.columns(2, gap="large")
+        for col, cond in zip([a, b], CONDICIONES):
+            with col:
+                st.markdown(f"**{cond}**")
+                kbase = pref + f"fabbase_{cond}_{clave_tipo}"
+                if kbase not in st.session_state:
+                    st.session_state[kbase] = _base_fabrica(datos, base_plan, cod or (base_plan or ""), cond)
+                fab_ed[cond] = st.data_editor(
+                    st.session_state[kbase], num_rows="dynamic", hide_index=True, use_container_width=True,
+                    key=pref + f"fab_{cond}_{clave_tipo}",
+                    column_config={"componente": st.column_config.TextColumn("Componente", required=True),
+                                   "frecuencia": st.column_config.TextColumn("Frecuencia (miles de km)")})
+        notas = st.text_area("Notas / sugeribles (opcional)", value=fila.get("notas_fabrica", ""), height=80,
+                             key=pref + "notas", placeholder="Ej. Bujías convencionales cada 20.000 km")
+
+    # ④ Repuestos y frecuencias
+    kms = kms_del_plan(cod or base_plan or "")
+    with st.container(key=f"pmf_4_{modo}"):
+        _titulo(4, "Repuestos y frecuencias",
+                "Escriba solo el código: el nombre, catálogo, reembolso (NO) y bodega (CUSTODIA) se asignan solos. "
+                "Deje «Horas MO» vacío para usar el tiempo sugerido. Marque con visto los mantenimientos.")
+        kbase = pref + "items_base"
+        if kbase not in st.session_state:
+            st.session_state[kbase] = _base_items(datos, base_plan)
+        cfg = {"item": st.column_config.TextColumn("Código", required=True, width="medium"),
+               "cantidad": st.column_config.NumberColumn("Cant.", min_value=0, format="%.2f", width="small"),
+               "es_insumo": st.column_config.CheckboxColumn("Insumo", width="small"),
+               "tiempo_mo": st.column_config.NumberColumn("Horas MO", min_value=0, format="%.2f", width="small")}
+        cfg.update({f"k{k}": st.column_config.CheckboxColumn(f"{k}K", width="small") for k in KMS})
+        items = st.data_editor(st.session_state[kbase], num_rows="dynamic", hide_index=True,
+                               use_container_width=True, column_config=cfg, key=pref + "items",
+                               column_order=["item", "cantidad", "es_insumo", "tiempo_mo"] + [f"k{k}" for k in kms])
+
+    # ⑤ Revisión y alertas
+    hp = datos["param"].get("hora_pvp", 39.0)
+    filas, errores, avisos = [], [], []
+    items = items.copy()
+    items["item"] = items["item"].fillna("").astype(str).str.strip()
+    items = items[items["item"] != ""]
+    for _, x in items.iterrows():
+        codigo, parte = buscar_parte(datos, x["item"])
+        descp = parte["descripcion"] if parte is not None else ""
+        sug, fuente = sugerir_tiempo(datos, codigo, descp, segmento) if segmento else (None, "Elija el segmento")
+        horas = x["tiempo_mo"] if pd.notna(x["tiempo_mo"]) else (sug if sug is not None else 0.0)
+        cant = float(x["cantidad"]) if pd.notna(x["cantidad"]) else 0.0
+        marcados = [k for k in kms if bool(x[f"k{k}"])]
+        alerta = []
+        if parte is None:
+            alerta.append("No existe en el maestro de partes")
+        if cant <= 0:
+            alerta.append("Falta la cantidad")
+        if not marcados:
+            alerta.append("Sin mantenimientos marcados")
+        if sug is not None and pd.notna(x["tiempo_mo"]) and abs(float(x["tiempo_mo"]) - sug) > 0.001:
+            alerta.append(f"Horas distintas a la sugerida ({_h(sug)} h)")
+        pvp = float(parte["pvp"]) if parte is not None else 0.0
+        filas.append({"Código": codigo, "Descripción": descp or "⚠️ no encontrado",
+                      "Catálogo": codigo.split("_")[0] if "_" in codigo else "",
+                      "Insumo": "SÍ" if bool(x["es_insumo"]) else "NO", "Cant.": cant,
+                      "Subtotal rep.": round(pvp * cant, 2), "Horas MO": float(horas),
+                      "Sugerido": sug, "Subtotal MO": round(float(horas) * hp, 2),
+                      "Frecuencia": ", ".join(f"{k}K" for k in marcados) if len(marcados) <= 6
+                      else f"{len(marcados)} mantenimientos", "Alertas": " · ".join(alerta),
+                      "_fuente": fuente, "_k": marcados, "_insumo": bool(x["es_insumo"])})
+    rev = pd.DataFrame(filas)
+
+    with st.container(key=f"pmf_5_{modo}"):
+        _titulo(5, "Revisión y alertas", "Las alertas no bloquean el guardado, salvo los datos obligatorios.")
+        if rev.empty:
+            st.info("Agregue repuestos en el paso 4.")
+        else:
+            st.dataframe(rev.drop(columns=["_fuente", "_k", "_insumo"]), hide_index=True, use_container_width=True,
+                         column_config={"Subtotal rep.": st.column_config.NumberColumn(format="$ %.2f"),
+                                        "Subtotal MO": st.column_config.NumberColumn(format="$ %.2f"),
+                                        "Horas MO": st.column_config.NumberColumn(format="%.2f"),
+                                        "Sugerido": st.column_config.NumberColumn(format="%.2f")})
+            # totales por mantenimiento
+            tot = []
+            for k in kms:
+                sel = rev[rev["_k"].map(lambda l: k in l)]
+                if sel.empty:
+                    continue
+                h = round(sel["Horas MO"].sum(), 2)
+                tot.append({"Mantenimiento": km_txt(k), "km": k, "Ítems": len(sel), "Horas MO": h,
+                            "Repuestos": round(sel["Subtotal rep."].sum(), 2), "Mano de obra": round(h * hp, 2),
+                            "Total PVP": round(sel["Subtotal rep."].sum() + h * hp, 2)})
+            tot = pd.DataFrame(tot)
+            if not tot.empty:
+                with st.expander("Ver totales por mantenimiento (a PVP)"):
+                    st.dataframe(tot.drop(columns="km"), hide_index=True, use_container_width=True,
+                                 column_config={c: st.column_config.NumberColumn(format="$ %.2f")
+                                                for c in ["Repuestos", "Mano de obra", "Total PVP"]})
+            # alerta de tiempo por segmento
+            if segmento:
+                for k, objetivo in OBJETIVO_SEGMENTO[segmento].items():
+                    h = float(tot.loc[tot["km"] == k, "Horas MO"].sum()) if not tot.empty else 0.0
+                    if abs(h - objetivo) > 0.005:
+                        dif = h - objetivo
+                        avisos.append(f"⏱️ Mantenimiento de {km_txt(k)}: {_h(h)} h de MO; el objetivo del "
+                                      f"segmento {segmento} es {_h(objetivo)} h "
+                                      f"({_h(abs(dif))} h {'más' if dif > 0 else 'menos'}).")
+            n_alert = int((rev["Alertas"] != "").sum())
+            if n_alert:
+                avisos.append(f"🔎 {n_alert} repuestos tienen alertas (columna «Alertas» de la tabla).")
+            # recordatorio de insumos
+            if INSUMO_FIJO not in set(rev["Código"]):
+                errores.append(f"Falta {INSUMO_FIJO} (INSUMOS MANTENIMIENTO): debe estar en todos los planes. "
+                               "Agréguelo en el paso 4 y marque si es insumo.")
+            if segmento:
+                mismos = [p for p, s in ((r["codigo_plan"], segmento_de(r)) for _, r in planes.iterrows())
+                          if s == segmento and p != plan]
+                if mismos:
+                    rec = datos["recetas"]
+                    frec = rec[rec["codigo_plan"].isin(mismos) & rec["item"].str.startswith("N_")]
+                    cuenta = frec.groupby("item")["codigo_plan"].nunique()
+                    faltan = [c for c, n in cuenta.items() if n >= len(mismos) * 0.6 and c not in set(rev["Código"])]
+                    if faltan:
+                        desc_p = dict(zip(datos["partes"]["codigo"], datos["partes"]["descripcion"]))
+                        avisos.append(f"💡 Otros planes del segmento {segmento} suelen llevar: "
+                                      + ", ".join(f"{c} ({desc_p.get(c, '')})" for c in faltan))
+        # datos obligatorios
+        if not desc:
+            errores.append("Escriba el modelo / versión.")
+        if not cod:
+            errores.append("Escriba el código del plan.")
+        elif modo == "crear" and cod in set(planes["codigo_plan"]):
+            errores.append(f"El código {cod} ya existe: edítelo en «Editar plan».")
+        if not segmento:
+            errores.append("Elija el segmento.")
+        if not t_cod or not t_nom:
+            errores.append("Elija o cree la columna del Tempario.")
+        fab_final = []
+        for cond, ed in fab_ed.items():
+            ed = ed.fillna("")
+            ed = ed[ed["componente"].astype(str).str.strip() != ""]
+            vacios = ed[ed["frecuencia"].astype(str).str.strip() == ""]["componente"].tolist()
+            if vacios:
+                msg = f"Frecuencias de fábrica ({cond}) sin completar: {', '.join(vacios)}."
+                (errores if modo == "crear" else avisos).append(msg if modo == "crear" else "📋 " + msg)
+            raros = [f"{r.componente}: «{r.frecuencia}»" for r in ed.itertuples()
+                     if str(r.frecuencia).strip() and not FREC_VALIDA.match(str(r.frecuencia).strip().upper())]
+            if raros:
+                avisos.append(f"✍️ Revise el formato en {cond}: " + "; ".join(raros))
+            fab_final += [{"codigo_plan": cod, "condicion": cond, "componente": str(r.componente).strip().upper(),
+                           "frecuencia": str(r.frecuencia).strip().upper()} for r in ed.itertuples()]
+        if rev.empty:
+            errores.append("Agregue al menos un repuesto.")
+
+        for e in errores:
+            st.error(e)
+        for a_ in avisos:
+            st.warning(a_)
+
+        texto = "💾 Crear plan" if modo == "crear" else "💾 Guardar cambios"
+        if st.button(texto, type="primary", disabled=bool(errores), key=pref + "guardar"):
+            fecha = hoy.strftime("%Y-%m-%d")
+            nuevo_plan = {"codigo_plan": cod, "descripcion": desc, "modelo": t_nom, "codigo_tempario": t_cod,
+                          "nombre_tempario": t_nom, "vigencia": fecha, "segmento": segmento,
+                          "notas_fabrica": notas.strip()}
+            lineas = []
+            for _, r in rev.iterrows():
+                lin = {"codigo_plan": cod, "item": r["Código"], "cantidad": r["Cant."], "reembolso": "NO",
+                       "es_insumo": "SI" if r["_insumo"] else "NO", "tipo_bodega": "CUSTODIA",
+                       "tiempo_mo": r["Horas MO"], "vigencia": fecha}
+                lin.update({f"k{k}": ("SI" if k in r["_k"] else "") for k in KMS})
+                lineas.append(lin)
+            pl = planes.reindex(columns=COLS_PLANES).fillna("").copy()
+            if modo == "crear":
+                pl = pd.concat([pl, pd.DataFrame([nuevo_plan])], ignore_index=True)
+            else:
+                i = pl.index[pl["codigo_plan"] == cod][0]
+                for k_, v_ in nuevo_plan.items():
+                    pl.loc[i, k_] = v_
+            rec = pd.concat([datos["recetas"][datos["recetas"]["codigo_plan"] != cod],
+                             pd.DataFrame(lineas, columns=COLS_RECETAS)], ignore_index=True)
+            fab = datos.get("fabrica", pd.DataFrame(columns=COLS_FABRICA))
+            fab = pd.concat([fab[fab["codigo_plan"] != cod], pd.DataFrame(fab_final, columns=COLS_FABRICA)],
+                            ignore_index=True)
+            with st.spinner("Guardando…"):
+                guardar_tabla("PM_Planes", pl.reindex(columns=COLS_PLANES).fillna(""))
+                guardar_tabla("PM_Recetas", rec[COLS_RECETAS])
+                guardar_tabla("PM_Fabrica", fab[COLS_FABRICA])
+                registrar(("Creó" if modo == "crear" else "Editó") + f" el plan {cod} ({desc}) · {len(lineas)} ítems"
+                          + (f" · {len(avisos)} alertas" if avisos else ""))
+                pm_datos.clear()
+            _limpiar_estado(f"pmf{modo}_")
+            st.session_state.pm_aviso = f"✅ Plan {cod} {'creado' if modo == 'crear' else 'actualizado'}."
+            st.rerun()
+
+
 def pm_editar(datos):
-    seccion = st.radio("Editar", ["Precios", "Recetas", "Planes", "Parámetros", "Historial"], horizontal=True,
-                       label_visibility="collapsed")
-    if seccion == "Precios":
+    if st.session_state.get("pm_aviso"):
+        st.success(st.session_state.pop("pm_aviso"))
+    es_admin = st.session_state.user["rol"] == "Administrador"
+    nombres = ["✏️ Editar plan", "➕ Crear plan"] + (["💲 Precios", "⚙️ Parámetros", "🕘 Historial"] if es_admin else [])
+    sub = st.tabs(nombres)
+    planes = datos["planes"]
+    etiqueta = lambda c: f"{planes.set_index('codigo_plan').loc[c, 'descripcion']} · {c}"
+
+    with sub[0]:
+        plan = st.selectbox("Plan a editar", planes["codigo_plan"].tolist(), index=None, format_func=etiqueta,
+                            placeholder="Escriba o elija el modelo…", key="pm_ed_plan")
+        if plan:
+            formulario_plan(datos, "editar", plan=plan)
+
+    with sub[1]:
+        origen = st.selectbox("Partir de un plan existente (opcional)", planes["codigo_plan"].tolist(), index=None,
+                              format_func=etiqueta, placeholder="Plan en blanco",
+                              help="Copia repuestos, frecuencias y datos de fábrica de otro plan para ahorrar tiempo.",
+                              key="pm_cr_origen")
+        formulario_plan(datos, "crear", origen=origen)
+
+    if not es_admin:
+        return
+    with sub[2]:
         st.caption("Edite precios o agregue repuestos al final de la tabla. Los cambios se aplican a todos los planes.")
         ed = st.data_editor(datos["partes"], num_rows="dynamic", hide_index=True, use_container_width=True,
                             key="ed_partes", column_config={
@@ -1340,77 +1894,7 @@ def pm_editar(datos):
                 pm_guardar("PM_Partes", ed, "Editó precios de repuestos")
                 st.success("Precios guardados.")
                 st.rerun()
-
-    elif seccion == "Recetas":
-        planes = datos["planes"]
-        plan = st.selectbox("Plan", planes["codigo_plan"].tolist(),
-                            format_func=lambda c: f"{planes.set_index('codigo_plan').loc[c, 'descripcion']} · {c}")
-        rec = datos["recetas"]
-        actual = rec[rec["codigo_plan"] == plan].copy()
-        vista = actual[["item", "cantidad", "tiempo_mo", "reembolso", "es_insumo", "tipo_bodega"] + KCOLS].copy()
-        for kc in KCOLS:
-            vista[kc] = vista[kc] == "SI"
-        cfg = {"item": st.column_config.SelectboxColumn("Ítem", options=sorted(datos["partes"]["codigo"]), required=True),
-               "cantidad": st.column_config.NumberColumn("Cant.", min_value=0, format="%.2f"),
-               "tiempo_mo": st.column_config.NumberColumn("Horas MO", min_value=0, format="%.2f"),
-               "reembolso": st.column_config.SelectboxColumn("Reembolso", options=["SI", "NO"]),
-               "es_insumo": st.column_config.SelectboxColumn("Insumo", options=["SI", "NO"])}
-        cfg.update({f"k{k}": st.column_config.CheckboxColumn(f"{k}K") for k in KMS})
-        st.caption("Marque en qué kilometrajes se cambia cada ítem. Agregue filas al final de la tabla.")
-        ed = st.data_editor(vista, num_rows="dynamic", hide_index=True, use_container_width=True,
-                            column_config=cfg, key=f"ed_rec_{plan}")
-        if st.button("💾 Guardar receta", type="primary"):
-            ed = ed.dropna(subset=["item"])
-            vig = planes.set_index("codigo_plan").loc[plan, "vigencia"]
-            nuevo = ed.assign(codigo_plan=plan, vigencia=vig)
-            nuevo[["reembolso", "es_insumo"]] = nuevo[["reembolso", "es_insumo"]].fillna("NO")
-            nuevo["tipo_bodega"] = nuevo["tipo_bodega"].fillna("CUSTODIA")
-            nuevo[["cantidad", "tiempo_mo"]] = nuevo[["cantidad", "tiempo_mo"]].fillna(0)
-            for kc in KCOLS:
-                nuevo[kc] = nuevo[kc].map(lambda v: "SI" if v is True else "")
-            completo = pd.concat([rec[rec["codigo_plan"] != plan], nuevo[COLS_RECETAS]], ignore_index=True)
-            pm_guardar("PM_Recetas", completo, f"Editó la receta del plan {plan}")
-            st.success("Receta guardada.")
-            st.rerun()
-
-    elif seccion == "Planes":
-        st.caption("Datos de cada plan. El código de Tempario agrupa las versiones en una columna del Tempario.")
-        ed = st.data_editor(datos["planes"], hide_index=True, use_container_width=True, key="ed_planes",
-                            disabled=["codigo_plan"])
-        if st.button("💾 Guardar planes", type="primary"):
-            pm_guardar("PM_Planes", ed, "Editó datos de planes")
-            st.success("Planes guardados.")
-            st.rerun()
-        st.divider()
-        st.markdown("**➕ Crear plan nuevo**")
-        with st.form("nuevo_plan", clear_on_submit=True):
-            a, b = st.columns(2)
-            cod = a.text_input("Código de plan *", placeholder="Ej. SP3GSL1500A42").strip().upper()
-            desc = b.text_input("Descripción *", placeholder="Ej. Seltos SP3c 1.5 IVT").strip()
-            a, b, c = st.columns(3)
-            modelo = a.text_input("Modelo *", placeholder="Ej. Seltos SP3c").strip()
-            ctemp = b.text_input("Código Tempario *", placeholder="Ej. SP3").strip()
-            vig = c.date_input("Vigencia", format="DD/MM/YYYY")
-            copiar = st.selectbox("Copiar la receta de (opcional)", [""] + datos["planes"]["codigo_plan"].tolist())
-            if st.form_submit_button("Crear plan", type="primary"):
-                if not (cod and desc and modelo and ctemp):
-                    st.error("Complete los campos obligatorios.")
-                elif cod in set(datos["planes"]["codigo_plan"]):
-                    st.error("Ese código de plan ya existe.")
-                else:
-                    fila = {"codigo_plan": cod, "descripcion": desc, "modelo": modelo, "codigo_tempario": ctemp,
-                            "nombre_tempario": modelo, "vigencia": vig.strftime("%Y-%m-%d")}
-                    guardar_tabla("PM_Planes", pd.concat([datos["planes"], pd.DataFrame([fila])], ignore_index=True))
-                    if copiar:
-                        base = datos["recetas"][datos["recetas"]["codigo_plan"] == copiar]
-                        base = base.assign(codigo_plan=cod, vigencia=fila["vigencia"])
-                        guardar_tabla("PM_Recetas", pd.concat([datos["recetas"], base], ignore_index=True))
-                    registrar(f"Creó el plan {cod}" + (f" copiando {copiar}" if copiar else ""))
-                    pm_datos.clear()
-                    st.success(f"Plan {cod} creado. Edite su receta en «Recetas».")
-                    st.rerun()
-
-    elif seccion == "Parámetros":
+    with sub[3]:
         with st.form("param"):
             a, b = st.columns(2)
             hp = a.number_input("Hora hombre a PVP ($)", value=float(datos["param"]["hora_pvp"]), min_value=0.0)
@@ -1421,8 +1905,7 @@ def pm_editar(datos):
                            f"Cambió hora hombre: PVP {hp} · PVC {hc}")
                 st.success("Parámetros guardados.")
                 st.rerun()
-
-    else:
+    with sub[4]:
         hist = leer_tabla("PM_Historial")
         if hist.empty:
             st.info("Sin cambios registrados.")
@@ -1438,19 +1921,22 @@ def pagina_planes():
         st.error(f"No se pudieron cargar los datos: {e}")
         return
     es_admin = st.session_state.user["rol"] == "Administrador"
-    nombres = ["🔎 Revisar plan", "⬇️ Descargas ERP"] + (["✏️ Editar", "📥 Importar"] if es_admin else [])
+    edita = puede_editar_planes()
+    nombres = ["🔎 Revisar plan", "⬇️ Descargas ERP"] + (["✏️ Editar"] if edita else []) + \
+        (["📥 Importar"] if es_admin else [])
     tabs = st.tabs(nombres)
     with tabs[0]:
         pm_revisar(datos)
     with tabs[1]:
         pm_descargas(datos)
-    if es_admin:
+    if edita:
         with tabs[2]:
             if datos["planes"].empty:
                 st.info("Primero importe el Tablero de Precios.")
             else:
                 pm_editar(datos)
-        with tabs[3]:
+    if es_admin:
+        with tabs[-1]:
             pm_importar(datos)
 
 
