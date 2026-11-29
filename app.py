@@ -932,7 +932,9 @@ CSS_PLANES = """
 .pm-item:last-child { border-bottom:none; }
 .pm-item .d { font-weight:600; color:#1f2937; }
 .pm-item .c { color:#8a919c; font-size:.82rem; }
-.pm-item > div:first-child { flex:1; }
+.pm-item > div:nth-child(2) { flex:1; }
+.pm-ico { width:40px; height:40px; border-radius:11px; background:#E3F8F5; color:#0E9C90; display:flex; align-items:center;
+          justify-content:center; flex:none; }
 .pm-item .q { color:#5b6270; font-size:.9rem; white-space:nowrap; min-width:120px; text-align:right; }
 .pm-item .p { font-weight:700; color:#05141F; white-space:nowrap; text-align:right; min-width:96px; }
 .pm-mo { background:#F7F9FC; border-radius:12px; padding:12px 14px; display:flex; justify-content:space-between; margin-top:10px; }
@@ -997,7 +999,9 @@ def html_detalle(det: pd.DataFrame, fila: dict, k: int, nivel: str, proximo: boo
     col_u, col_s = ("PVP unit.", "Subtotal PVP") if nivel == "PVP" else ("PVC unit.", "Subtotal PVC")
     otro = "PVC" if nivel == "PVP" else "PVP"
     items = "".join(
-        f'<div class="pm-item"><div><div class="d">{r["Descripción"]}</div><div class="c">{r["Código"]}</div></div>'
+        f'<div class="pm-item"><div class="pm-ico" title="{NOMBRES_TIPO[tipo_repuesto(r["Código"], r["Descripción"])]}">'
+        f'{icono_svg(tipo_repuesto(r["Código"], r["Descripción"]))}</div>'
+        f'<div><div class="d">{r["Descripción"]}</div><div class="c">{r["Código"]}</div></div>'
         f'<div class="q">{num_es(r["Cantidad"])} × {dinero(r[col_u])}</div><div class="p">{dinero(r[col_s])}</div></div>'
         for _, r in det.iterrows())
     badge = '<span class="pm-badge">Próximo mantenimiento</span>' if proximo else ""
@@ -1019,6 +1023,65 @@ def html_resumen(res: pd.DataFrame, nivel: str, sel: int, prox) -> str:
         for _, r in res.iterrows())
     return (f'<table class="pm-tabla"><tr><th>Kilometraje</th><th>Ítems</th><th>Mano de obra</th><th>Repuestos</th>'
             f'<th>MO</th><th>Total {nivel}</th></tr>{filas}</table>')
+
+
+# ---------- íconos de repuestos (diseño propio, SVG de línea 24×24) ----------
+ICONOS_REPUESTO = {
+    "aceite_motor": '<path d="M12 3c-3 4-5.5 7-5.5 10a5.5 5.5 0 0 0 11 0C17.5 10 15 7 12 3z"/><path d="M9.5 13.5a2.5 2.5 0 0 0 2.5 2.5"/>',
+    "aceite_transmision": '<path d="M9.50 4.30 L10.87 2.63 L12.18 3.03 L12.39 5.18 L13.18 5.82 L15.32 5.61 L15.97 6.82 L14.60 8.49 L14.70 9.50 L16.37 10.87 L15.97 12.18 L13.82 12.39 L13.18 13.18 L13.39 15.32 L12.18 15.97 L10.51 14.60 L9.50 14.70 L8.13 16.37 L6.82 15.97 L6.61 13.82 L5.82 13.18 L3.68 13.39 L3.03 12.18 L4.40 10.51 L4.30 9.50 L2.63 8.13 L3.03 6.82 L5.18 6.61 L5.82 5.82 L5.61 3.68 L6.82 3.03 L8.49 4.40Z"/><circle cx="9.5" cy="9.5" r="2"/><path d="M18.5 13.5c-1.2 1.6-2 2.8-2 4a2 2 0 0 0 4 0c0-1.2-.8-2.4-2-4z"/>',
+    "filtro_aceite": '<rect x="6" y="6" width="12" height="15" rx="2"/><path d="M8 3h8v3H8zM9 10v7M12 10v7M15 10v7"/>',
+    "filtro_aire": '<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M5.5 15l2-6 2 6 2-6 2 6 2-6 2 6"/>',
+    "filtro_cabina": '<rect x="3" y="4" width="18" height="10" rx="2"/><path d="M5.5 11.5l2-5 2 5 2-5 2 5 2-5 2 5"/><path d="M6 18h8a2 2 0 1 0-2-2M6 21h5"/>',
+    "filtro_combustible": '<rect x="7" y="6" width="10" height="12" rx="3"/><path d="M12 2v4M12 18v4M7 10h10M7 14h10"/>',
+    "bujias": '<path d="M10 2h4v3h-4zM8.5 5h7v3h-7zM10 8h4v7h-4zM11 15h2v3h-2zM12 18v2.5h3"/><path d="M17 17l2-1M17.5 20l2 .5"/>',
+    "bandas": '<circle cx="6.5" cy="12" r="4"/><circle cx="18" cy="12" r="3"/><path d="M6.5 8 18 9M6.5 16 18 15"/><circle cx="6.5" cy="12" r="1.2"/><circle cx="18" cy="12" r="1"/>',
+    "poleas": '<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/><path d="M12 6v4M12 14v4M6 12h4M14 12h4"/>',
+    "refrigerante": '<path d="M10 4a2 2 0 0 1 4 0v9.3a4 4 0 1 1-4 0z"/><path d="M12 9v6.5"/><path d="M16.5 6h3M16.5 9h3"/>',
+    "frenos": '<circle cx="11" cy="12" r="7.5"/><circle cx="11" cy="12" r="2"/><path d="M17 6.5c2 1.3 3.5 3.3 3.5 5.5S19 16.2 17 17.5"/><path d="M11 6.5v1M11 16.5v1M5.5 12h1M15.5 12h1"/>',
+    "limpiadores": '<rect x="6" y="9" width="8" height="12" rx="2"/><path d="M8 9V6h4v3M10 6V4h4"/><path d="M17 5h.01M19.5 4h.01M19.5 7h.01M17 8h.01M21.5 5.5h.01"/>',
+    "limpiaparabrisas": '<path d="M3 17c2.5-6 15.5-6 18 0"/><path d="M12 17 6.5 9"/><path d="M15.5 6.5c-.8 1-1.3 1.8-1.3 2.5a1.3 1.3 0 0 0 2.6 0c0-.7-.5-1.5-1.3-2.5zM19.5 9.5c-.6.8-1 1.4-1 2a1 1 0 0 0 2 0c0-.6-.4-1.2-1-2z"/>',
+    "arandelas": '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.5"/>',
+    "insumos": '<path d="M4 8l8-4 8 4v8l-8 4-8-4z"/><path d="M4 8l8 4 8-4M12 12v8"/>',
+}
+NOMBRES_TIPO = {
+    "aceite_motor": "Aceite de motor", "aceite_transmision": "Aceite de transmisión", "filtro_aceite": "Filtro de aceite",
+    "filtro_aire": "Filtro de aire", "filtro_cabina": "Filtro de cabina", "filtro_combustible": "Filtro de combustible",
+    "bujias": "Bujías", "bandas": "Bandas y correas", "poleas": "Poleas, tensores y bomba de agua",
+    "refrigerante": "Refrigerante", "frenos": "Líquido de frenos", "limpiadores": "Limpiadores y aditivos",
+    "limpiaparabrisas": "Limpiaparabrisas", "arandelas": "Empaques y arandelas", "insumos": "Insumos",
+}
+REGLAS_TIPO = [
+    (r"INSUMOS", "insumos"),
+    (r"FILTRO DE ACEITE", "filtro_aceite"),
+    (r"ACEITE .*(GASOLINA|DIESEL)", "aceite_motor"),
+    (r"OPTIMIZADOR", "limpiadores"),
+    (r"ACEITE|PSF", "aceite_transmision"),
+    (r"FILTRO DE ACEITE", "filtro_aceite"),
+    (r"FILTRO (DE )?AIRE", "filtro_aire"),
+    (r"PART[IÍ]CULAS|CABINA|POLEN", "filtro_cabina"),
+    (r"FILTRO", "filtro_combustible"),
+    (r"BUJIA", "bujias"),
+    (r"POLEA|TENSOR|BOMBA", "poleas"),
+    (r"BANDA|CORREA", "bandas"),
+    (r"REFRIGERANTE", "refrigerante"),
+    (r"L[IÍ]QUIDO DE FRENOS", "frenos"),
+    (r"PARABRISAS", "limpiaparabrisas"),
+    (r"ARANDELA|SILIC|EMPAQUE|SELLO", "arandelas"),
+    (r"LIMPIADOR|ADITIVO", "limpiadores"),
+]
+
+
+def tipo_repuesto(codigo: str, descripcion: str) -> str:
+    texto = f"{descripcion} {codigo}".upper()
+    for patron, tipo in REGLAS_TIPO:
+        if re.search(patron, texto):
+            return tipo
+    return "insumos"
+
+
+def icono_svg(tipo: str, tam: int = 22) -> str:
+    return (f'<svg viewBox="0 0 24 24" width="{tam}" height="{tam}" fill="none" stroke="currentColor" '
+            f'stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">{ICONOS_REPUESTO[tipo]}</svg>')
 
 
 # ---------- actividades deducidas de los repuestos ----------
