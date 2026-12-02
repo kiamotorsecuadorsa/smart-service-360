@@ -2253,7 +2253,9 @@ def mes_editable(datos, codigo: str, mes: str) -> bool:
 def alertas_personal(personas: pd.DataFrame) -> pd.DataFrame:
     """Posibles errores de datos: cédulas inválidas o repetidas con otro nombre, personas duplicadas."""
     act = personas[personas["estado"] != "Baja"].copy()
-    act["nombre"] = act.apply(nombre_de, axis=1)
+    if act.empty:
+        return pd.DataFrame(columns=["id", "codigo", "alerta"])
+    act["nombre"] = [nombre_de(r) for _, r in act.iterrows()]
     out = []
     for _, p in act.iterrows():
         if not str(p["cedula"]).strip():
@@ -2760,7 +2762,7 @@ def excel_personal(datos) -> bytes:
     ag = cargar_agencias().set_index("codigo_form")
     pers = datos["personas"].copy()
     pers.insert(2, "agencia", pers["codigo"].map(ag["agencia"]))
-    pers.insert(3, "nombre_completo", pers.apply(nombre_de, axis=1))
+    pers.insert(3, "nombre_completo", [nombre_de(r) for _, r in pers.iterrows()])
     nombres = dict(zip(pers["id"], pers["nombre_completo"]))
     d = datos["dias"].copy()
     det = []
