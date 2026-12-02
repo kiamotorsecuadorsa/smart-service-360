@@ -2388,6 +2388,48 @@ def calendario_persona(prefijo: str, mes: str, dias_taller: dict, bloqueado: boo
     return dias
 
 
+def _alternar_grupo(claves: list, dia: date, tope: float):
+    """Aplica a todas las personas elegidas el siguiente estado (según la primera)."""
+    actual = min(tope, st.session_state[claves[0]].get(dia, tope))
+    nuevo = 0.5 if actual == 1.0 else (0.0 if actual == 0.5 else None)
+    for c in claves:
+        if nuevo is None:
+            st.session_state[c].pop(dia, None)
+        else:
+            st.session_state[c][dia] = nuevo
+
+
+def _restablecer_grupo(claves: list):
+    for c in claves:
+        st.session_state[c] = {}
+
+
+def calendario_grupo(prefijo: str, claves: list, mes: str, dias_taller: dict, bloqueado: bool) -> dict:
+    """Un solo calendario para una o varias personas."""
+    anio, m = map(int, mes.split("-"))
+    dias = dias_de_persona(st.session_state[claves[0]], dias_taller)
+    no_trab = sum(dias_taller.values()) - sum(dias.values())
+    _contador("Trabajó" if len(claves) == 1 else "Trabajó cada uno", dias,
+              f" · No trabajó: {_n(no_trab)} {'día' if no_trab == 1 else 'días'}")
+    _pintar_medios(prefijo, dias)
+    with st.container(key=f"cal_{prefijo}"):
+        for col, nom in zip(st.columns(7), DIAS_SEM):
+            col.markdown(f"<div class='cal-head'>{nom}</div>", unsafe_allow_html=True)
+        for semana in _cal.Calendar(firstweekday=0).monthdatescalendar(anio, m):
+            for col, dia in zip(st.columns(7), semana):
+                if dia.month != m:
+                    col.write("")
+                    continue
+                tope = dias_taller.get(dia)
+                col.button(f"{dia:%d}", key=f"{prefijo}_{dia:%Y%m%d}", type="primary" if dia in dias else "secondary",
+                           on_click=_alternar_grupo, args=(claves, dia, tope), disabled=bloqueado or not tope,
+                           use_container_width=True)
+    if not bloqueado:
+        st.button("↺ Restablecer a los días del taller", key=f"{prefijo}_rst", on_click=_restablecer_grupo,
+                  args=(claves,))
+    return dias
+
+
 # ---------- formulario de persona ----------
 def _form_persona(pref: str, p: dict, personas_agencia: pd.DataFrame, todas: pd.DataFrame | None = None):
     """Campos de una persona. Devuelve (datos, errores)."""
@@ -2480,6 +2522,7 @@ def _guardar_personas_agencia(codigo: str, df: pd.DataFrame, accion: str):
 
 
 # ---------- pestaña: personal de la agencia ----------
+@st.fragment
 def per_tab_personal(datos, codigo: str):
     todas = datos["personas"]
     pers = todas[todas["codigo"] == codigo].copy()
@@ -2605,6 +2648,7 @@ def personas_del_mes(pers: pd.DataFrame, mes: str) -> pd.DataFrame:
     return pers[(pers["estado"] != "Baja") | (pers["fecha_baja"] >= inicio)]
 
 
+@st.fragment
 def per_tab_dias(datos, codigo: str):
     meses = meses_disponibles()
     es_admin = st.session_state.user["rol"] == "Administrador"
@@ -2653,24 +2697,44 @@ def per_tab_dias(datos, codigo: str):
 
     st.markdown(f"#### 2 · Días trabajados por persona ({len(pers)})")
     if editable:
-        st.caption("Cada persona viene con los días del taller. Toque los días que NO trabajó: "
-                   "1 toque = medio día · 2 toques = no trabajó · 3 toques = vuelve a día completo.")
+        st.caption("Todos vienen con los días del taller. Elija una o varias personas y toque los días que NO "
+                   "trabajaron: 1 toque = medio día · 2 toques = no trabajó · 3 toques = vuelve a día completo.")
     if not dias_taller:
         st.info("Primero marque los días del taller.")
     resultado = {}
     orden = {c: i for i, c in enumerate(CARGOS)}
     pers = pers.assign(_o=pers["cargo"].map(orden).fillna(99)).sort_values(["_o", "primer_apellido"])
+    filas_res, etiquetas = [], {}
+    total_taller = sum(dias_taller.values())
     for _, p in pers.iterrows():
         pp = f"{prefijo}_{_slug(p['id'])}"
         st.session_state.setdefault(f"{pp}_aj", {})
         dias_p = dias_de_persona(st.session_state[f"{pp}_aj"], dias_taller)
-        no_trab = sum(dias_taller.values()) - sum(dias_p.values())
+        resultado[p["id"]] = dias_p
+        no_trab = total_taller - sum(dias_p.values())
         baja = f" · 🚪 baja {p['fecha_baja']}" if p["estado"] == "Baja" else ""
-        resumen = f"{_n(sum(dias_p.values()))} días" + (f" · no trabajó {_n(no_trab)}" if no_trab else "")
-        with st.expander(f"👤 {nombre_de(p)} · {p['cargo']}{baja} — {resumen}"):
-            if dias_taller:
-                resultado[p["id"]] = calendario_persona(pp, mes, dias_taller, not editable)
-        resultado.setdefault(p["id"], dias_p)
+        etiquetas[p["id"]] = f"{nombre_de(p)} · {p['cargo']}{baja}"
+        filas_res.append({"Persona": nombre_de(p), "Cargo": p["cargo"], "Días": sum(dias_p.values()),
+                          "Horas": sum(dias_p.values()) * HORAS_DIA, "No trabajó (días)": no_trab,
+                          "Estado": "🚪 Baja " + p["fecha_baja"] if p["estado"] == "Baja" else ""})
+    if filas_res:
+        st.dataframe(pd.DataFrame(filas_res), hide_index=True, use_container_width=True,
+                     column_config={"Días": st.column_config.NumberColumn(format="%g"),
+                                    "No trabajó (días)": st.column_config.NumberColumn(format="%g")})
+    if dias_taller and etiquetas:
+        elegidos = st.multiselect("👤 Personas", list(etiquetas), format_func=etiquetas.get, key=f"{prefijo}_sel",
+                                  placeholder=("Elija una o varias personas para marcar los días que no trabajaron…"
+                                               if editable else "Elija una persona para ver su calendario…"))
+        if elegidos:
+            claves = [f"{prefijo}_{_slug(p)}_aj" for p in elegidos]
+            if len(elegidos) > 1:
+                distintos = len({tuple(sorted(st.session_state[c].items())) for c in claves}) > 1
+                st.caption(f"Lo que marque se aplica a las {len(elegidos)} personas elegidas."
+                           + (" Ojo: hoy tienen días distintos; el calendario muestra los de "
+                              f"{etiquetas[elegidos[0]].split(' · ')[0]}." if distintos else ""))
+            dias_g = calendario_grupo(f"{prefijo}_g", claves, mes, dias_taller, not editable)
+            for p in elegidos:
+                resultado[p] = dias_de_persona(st.session_state[f"{prefijo}_{_slug(p)}_aj"], dias_taller)
 
     if editable:
         faltan = not dias_taller
@@ -2754,8 +2818,11 @@ def per_resumen(datos):
         st.markdown("**Meses reabiertos actualmente:** " + ", ".join(
             f"{r['codigo']} · {mes_txt(r['mes'])}" for _, r in abiertos.iterrows()))
 
-    st.download_button("⬇️ Descargar personal y días (Excel)", excel_personal(datos), file_name=
-                       f"Personal_red_KIA_{datetime.now(ZONA):%Y%m%d}.xlsx", use_container_width=False)
+    if st.button("⬇️ Preparar Excel de personal y días"):
+        st.session_state.per_excel = excel_personal(datos)
+    if st.session_state.get("per_excel"):
+        st.download_button("📥 Descargar Excel", st.session_state.per_excel,
+                           file_name=f"Personal_red_KIA_{datetime.now(ZONA):%Y%m%d}.xlsx", type="primary")
 
 
 def excel_personal(datos) -> bytes:
@@ -2820,7 +2887,14 @@ def importar_formulario(archivo):
                          "actualizado": str(r["fecha_envio"])[:16], "actualizado_por": "Formulario"})
     personas = pd.DataFrame(personas, columns=COLS_PER)
     personas["cedula"] = resolver_cedulas(personas)
-    return personas, pd.DataFrame(dias, columns=COLS_DIAS), ult
+    dias = pd.DataFrame(dias, columns=COLS_DIAS)
+    # nadie puede tener más días que el taller: se recorta a los días (y jornadas) del concesionario
+    taller = {(r.codigo, r.mes): _a_dias(r.completos, r.medios, r.mes) for r in dias[dias["persona_id"] == TALLER].itertuples()}
+    for i, r in dias[dias["persona_id"] != TALLER].iterrows():
+        t = taller.get((r["codigo"], r["mes"]), {})
+        p = {d: min(v, t[d]) for d, v in _a_dias(r["completos"], r["medios"], r["mes"]).items() if d in t}
+        dias.loc[i, ["completos", "medios"]] = list(_de_dias(p))
+    return personas, dias, ult
 
 
 # Dueño confirmado de cédulas que aparecen con dos nombres en el formulario (por apellido)
@@ -2893,15 +2967,15 @@ def pagina_personal():
     mias = agencias_de_usuario(u)
 
     if es_admin:
-        t_ag, t_res, t_imp = st.tabs(["🏢 Por agencia", "📊 Resumen de la red", "📥 Importar del formulario"])
-        with t_res:
+        vista = st.segmented_control("Vista", ["🏢 Por agencia", "📊 Resumen de la red", "📥 Importar del formulario"],
+                                     default="🏢 Por agencia", key="per_vista", label_visibility="collapsed")
+        if vista == "📊 Resumen de la red":
             per_resumen(datos)
-        with t_imp:
+            return
+        if vista == "📥 Importar del formulario":
             per_importar(datos)
-        contenedor = t_ag
-    else:
-        contenedor = st.container()
-    with contenedor:
+            return
+    with st.container():
         if not mias:
             st.warning("Su usuario no tiene agencias asignadas. Pida a un administrador que se las asigne.")
             return
@@ -2923,11 +2997,12 @@ def pagina_personal():
                     f'<div class="per-kpi"><small>Días de {mes_txt(mes_actual())}</small>'
                     f'<b>{"✅ Registrados" if not reg.empty else "⏳ Pendientes"}</b></div></div>',
                     unsafe_allow_html=True)
-        t1, t2 = st.tabs(["👤 Personal", "📅 Días laborados"])
-        with t1:
-            per_tab_personal(datos, codigo)
-        with t2:
+        sec = st.segmented_control("Sección", ["👤 Personal", "📅 Días laborados"], default="👤 Personal",
+                                   key="per_sec", label_visibility="collapsed")
+        if sec == "📅 Días laborados":
             per_tab_dias(datos, codigo)
+        else:
+            per_tab_personal(datos, codigo)
 
 
 MODULOS = [
