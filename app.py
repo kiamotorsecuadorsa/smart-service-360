@@ -502,14 +502,18 @@ def pagina_usuarios():
         nombre = b.text_input("Nombre completo *").strip()
         a, b = st.columns(2)
         rol = a.selectbox("Rol *", ROLES)
-        agencia = b.text_input("Agencia (solo para jefes de taller)").strip()
+        _ag = cargar_agencias()
+        sel_ag = b.multiselect("Agencias a cargo (solo jefes de taller)", _ag["codigo_form"].tolist(),
+                               format_func=lambda c: _ag.set_index("codigo_form").loc[c, "etiqueta"],
+                               placeholder="Escriba el código o la ciudad…")
+        agencia = "; ".join(sel_ag)
         if st.form_submit_button("Crear usuario", type="primary"):
             if "@" not in correo or not nombre:
                 st.error("Ingrese un correo válido y el nombre.")
             elif correo in set(df["usuario"]):
                 st.error("Ese usuario ya existe.")
             elif rol == "Jefe de taller" and not agencia:
-                st.error("Indique la agencia del jefe de taller.")
+                st.error("Indique al menos una agencia a cargo del jefe de taller.")
             else:
                 temp = clave_temporal()
                 salt, h = hash_clave(temp)
@@ -558,6 +562,18 @@ def pagina_usuarios():
             st.rerun()
         if es_yo:
             st.caption("No puede desactivar su propio usuario.")
+        if df.loc[i, "rol"] == "Jefe de taller":
+            _ag = cargar_agencias()
+            actuales = [c.strip() for c in str(df.loc[i, "agencia"]).split(";") if c.strip() in set(_ag["codigo_form"])]
+            nuevas = st.multiselect("🏢 Agencias a cargo", _ag["codigo_form"].tolist(), default=actuales,
+                                    format_func=lambda c: _ag.set_index("codigo_form").loc[c, "etiqueta"],
+                                    key=f"ag_{sel}")
+            if nuevas != actuales and st.button("💾 Guardar agencias", key=f"agg_{sel}"):
+                df.loc[i, "agencia"] = "; ".join(nuevas)
+                df.loc[i, "actualizado"] = ahora()
+                guardar_usuarios(df)
+                st.session_state.aviso = f"Agencias de **{sel}** actualizadas."
+                st.rerun()
         if df.loc[i, "rol"] == "Administrador":
             st.caption("🔧 Los administradores siempre pueden crear y editar planes de mantenimiento.")
         else:
@@ -2058,12 +2074,868 @@ def pagina_planes():
 # ---------------------------------------------------------------------------
 # Registro de módulos: para agregar uno nuevo, añada una entrada aquí y su función
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Módulo Personal: personal de cada agencia y días laborados por mes
+# ---------------------------------------------------------------------------
+import calendar as _cal
+from datetime import date
+
+CARGOS = ["Jefe de taller", "Asesor de servicio", "Asesor de entregas", "Técnico", "Control de calidad",
+          "Analista de garantías", "Lavador"]
+CARGOS_CON_CORREO = ["Jefe de taller", "Asesor de servicio", "Asesor de entregas", "Control de calidad",
+                     "Analista de garantías"]
+NIVELES_CERTIFICACION = ["Sin certificación", "Certificación (nivel inicial)", "Experto", "Master"]
+ESPECIALIDADES_EXPERTO = ["Chasis", "Motor", "Electricidad"]
+NIVELES_EV = ["NA", "Certificación EV", "Experto EV"]
+SIN_DDMS = "No tiene (técnico nuevo)"
+MOTIVOS_BAJA = ["Renuncia", "Desvinculación", "Traslado a otra agencia", "Jubilación", "Otro"]
+HORAS_DIA = 8
+DIAS_SEM = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
+NOMBRES_MES = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre",
+               "Octubre", "Noviembre", "Diciembre"]
+PRIMER_MES = "2026-10"          # primer mes con información (formulario Oct–Nov)
+
+COLS_PER = ["id", "codigo", "primer_nombre", "segundo_nombre", "primer_apellido", "segundo_apellido", "cedula",
+            "cargo", "correo", "codigo_ddms", "certificacion", "especialidades", "certificacion_ev", "estado",
+            "fecha_baja", "motivo_baja", "creado", "actualizado", "actualizado_por"]
+COLS_DIAS = ["codigo", "mes", "persona_id", "completos", "medios", "actualizado", "actualizado_por"]
+COLS_APERT = ["codigo", "mes", "estado", "por", "fecha"]
+TALLER = "TALLER"
+
+CSS_PERSONAL = """
+<style>
+[class*="st-key-cal_"] div[data-testid="stHorizontalBlock"] { flex-wrap: nowrap !important; gap: 4px !important; }
+[class*="st-key-cal_"] div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] {
+    min-width: 0 !important; width: auto !important; flex: 1 1 0 !important; }
+[class*="st-key-cal_"] .stButton button { padding: .25rem .2rem; min-height: 2.3rem; }
+[class*="st-key-cal_"] .stButton button p { white-space: normal; line-height: 1.15; font-size: .85rem; }
+.cal-head { text-align:center; font-weight:700; font-size:.82rem; color:#5b6270; }
+.contador { background:#E8F1FC; border-left:5px solid #1F6FD1; border-radius:10px; padding:.55rem .9rem;
+            margin-bottom:.7rem; font-size:1.05rem; color:#05141F; }
+.contador b { color:#1F6FD1; font-size:1.25rem; }
+.contador span { display:block; font-size:.85rem; color:#555; margin-top:.1rem; }
+.per-head { background:#05141F; color:#fff; border-radius:16px; padding:16px 22px; margin-bottom:10px; }
+.per-head h3 { margin:0; color:#fff; font-size:1.35rem; }
+.per-head span { color:#9fb3c8; font-size:.92rem; }
+.per-kpis { display:flex; gap:10px; flex-wrap:wrap; margin:4px 0 12px; }
+.per-kpi { background:#F7F9FC; border:1px solid #E6E9EE; border-radius:14px; padding:10px 16px; min-width:150px; }
+.per-kpi small { display:block; color:#6b7280; font-size:.8rem; }
+.per-kpi b { color:#05141F; font-size:1.25rem; }
+.estado-mes { display:inline-block; border-radius:20px; padding:5px 14px; font-weight:700; font-size:.9rem; }
+.estado-mes.abierto { background:#E3F8F5; color:#0E9C90; }
+.estado-mes.cerrado { background:#F2F4F7; color:#5b6270; }
+@media (max-width: 640px) {
+  [class*="st-key-cal_"] .stButton button p { font-size:.66rem; }
+  .cal-head { font-size:.68rem; }
+}
+</style>
+"""
+
+
+# ---------- utilidades ----------
+def cedula_valida(ced: str) -> bool:
+    ced = str(ced or "")
+    if len(ced) != 10 or not ced.isdigit():
+        return False
+    prov = int(ced[:2])
+    if not (1 <= prov <= 24 or prov == 30) or int(ced[2]) >= 6:
+        return False
+    suma = 0
+    for i, coef in enumerate([2, 1, 2, 1, 2, 1, 2, 1, 2]):
+        p = int(ced[i]) * coef
+        suma += p - 9 if p > 9 else p
+    return (10 - suma % 10) % 10 == int(ced[9])
+
+
+def nombre_de(p) -> str:
+    return " ".join(str(p.get(k, "") or "").strip() for k in
+                    ["primer_nombre", "segundo_nombre", "primer_apellido", "segundo_apellido"]
+                    if str(p.get(k, "") or "").strip())
+
+
+def _slug(s: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]+", "_", _sin_tildes(s)).strip("_")
+
+
+def _n(x: float) -> str:
+    return f"{x:g}".replace(".", ",")
+
+
+def mes_actual() -> str:
+    hoy = datetime.now(ZONA)
+    return f"{hoy.year}-{hoy.month:02d}"
+
+
+def mes_txt(m: str) -> str:
+    a, mm = m.split("-")
+    return f"{NOMBRES_MES[int(mm) - 1]} {a}"
+
+
+def meses_disponibles() -> list:
+    """Desde el primer mes con información hasta el mes en curso (más reciente primero)."""
+    a, m = map(int, PRIMER_MES.split("-"))
+    fin = mes_actual()
+    out = []
+    while f"{a}-{m:02d}" <= fin:
+        out.append(f"{a}-{m:02d}")
+        a, m = (a + 1, 1) if m == 12 else (a, m + 1)
+    return out[::-1]
+
+
+def _a_dias(completos: str, medios: str, mes: str) -> dict:
+    a, m = map(int, mes.split("-"))
+    out = {}
+    for txt, v in [(completos, 1.0), (medios, 0.5)]:
+        for x in str(txt or "").split(","):
+            x = x.strip()
+            if x.isdigit():
+                try:
+                    out[date(a, m, int(x))] = v
+                except ValueError:
+                    pass
+    return dict(sorted(out.items()))
+
+
+def _de_dias(dias: dict) -> tuple:
+    return (",".join(str(d.day) for d, v in sorted(dias.items()) if v == 1.0),
+            ",".join(str(d.day) for d, v in sorted(dias.items()) if v == 0.5))
+
+
+@st.cache_data
+def cargar_agencias() -> pd.DataFrame:
+    return pd.read_csv(BASE / "agencias.csv", encoding="utf-8", dtype=str).fillna("")
+
+
+def agencias_de_usuario(u: dict) -> list:
+    """Códigos de agencia que puede ver el usuario (administrador: todas)."""
+    ag = cargar_agencias()
+    if u.get("rol") == "Administrador":
+        return ag["codigo_form"].tolist()
+    df = usuarios()
+    fila = df[df["usuario"] == u.get("usuario")]
+    texto = fila.iloc[0]["agencia"] if not fila.empty else u.get("agencia", "")
+    pedidas = [x.strip() for x in re.split(r"[;\n]", str(texto or "")) if x.strip()]
+    return [c for c in ag["codigo_form"] if c in pedidas]
+
+
+# ---------- almacenamiento ----------
+def upsert_tabla(hoja: str, claves: dict, df: pd.DataFrame, columnas: list):
+    """Reemplaza solo las filas que cumplen `claves` (ej. una agencia y un mes) sin tocar el resto."""
+    df = df.reindex(columns=columnas).fillna("").astype(str)
+    if not usa_google():
+        actual = leer_tabla(hoja)
+        if not actual.empty:
+            mask = pd.Series(True, index=actual.index)
+            for k, v in claves.items():
+                mask &= actual[k].astype(str) == str(v)
+            actual = actual[~mask]
+        pd.concat([actual, df], ignore_index=True).reindex(columns=columnas).to_csv(BASE / f"{hoja}.csv", index=False)
+        return
+    _google({"action": "upsert", "sheet": hoja, "keys": {k: str(v) for k, v in claves.items()},
+             "header": columnas, "rows": df.values.tolist()})
+
+
+@st.cache_data(ttl=60, show_spinner="Cargando personal…")
+def per_datos() -> dict:
+    d = leer_varias(["PER_Personas", "PER_Dias", "PER_Aperturas"])
+    return {"personas": d["PER_Personas"].reindex(columns=COLS_PER).fillna("").astype(str),
+            "dias": d["PER_Dias"].reindex(columns=COLS_DIAS).fillna("").astype(str),
+            "aperturas": d["PER_Aperturas"].reindex(columns=COLS_APERT).fillna("").astype(str)}
+
+
+def mes_editable(datos, codigo: str, mes: str) -> bool:
+    if mes == mes_actual():
+        return True
+    ap = datos["aperturas"]
+    return not ap[(ap["codigo"] == codigo) & (ap["mes"] == mes) & (ap["estado"] == "Abierto")].empty
+
+
+def alertas_personal(personas: pd.DataFrame) -> pd.DataFrame:
+    """Posibles errores de datos: cédulas inválidas o repetidas con otro nombre, personas duplicadas."""
+    act = personas[personas["estado"] != "Baja"].copy()
+    act["nombre"] = act.apply(nombre_de, axis=1)
+    out = []
+    for _, p in act.iterrows():
+        if not str(p["cedula"]).strip():
+            out.append({"id": p["id"], "codigo": p["codigo"], "alerta": "Falta la cédula: complétela"})
+        elif not cedula_valida(p["cedula"]):
+            out.append({"id": p["id"], "codigo": p["codigo"], "alerta": f"Cédula no válida ({p['cedula']})"})
+    for ced, g in act[act["cedula"].str.strip() != ""].groupby("cedula"):
+        if g["nombre"].str.upper().nunique() > 1:
+            for _, p in g.iterrows():
+                otros = [f"{r['nombre']} ({r['codigo']})" for _, r in g.iterrows() if r["id"] != p["id"]]
+                out.append({"id": p["id"], "codigo": p["codigo"],
+                            "alerta": f"Misma cédula que {', '.join(otros)}"})
+    for (cod, nom), g in act.groupby(["codigo", act["nombre"].str.upper()]):
+        if len(g) > 1:
+            for _, p in g.iterrows():
+                out.append({"id": p["id"], "codigo": cod, "alerta": "Persona registrada dos veces en la agencia"})
+    return pd.DataFrame(out, columns=["id", "codigo", "alerta"])
+
+
+# ---------- calendarios ----------
+def _alternar(clave: str, dia: date, tope: float):
+    marcados = st.session_state[clave]
+    actual = marcados.get(dia)
+    if actual is None:
+        marcados[dia] = tope
+    elif actual == 1.0:
+        marcados[dia] = 0.5
+    else:
+        marcados.pop(dia)
+
+
+def _rellenar(clave: str, anio: int, mes: int, sabado: float):
+    st.session_state[clave] = {d: (sabado if d.weekday() == 5 else 1.0)
+                               for d in _cal.Calendar().itermonthdates(anio, mes)
+                               if d.month == mes and d.weekday() < 6}
+
+
+def _vaciar(clave: str):
+    st.session_state[clave] = {}
+
+
+def _contador(texto: str, dias: dict, extra: str = ""):
+    comp = sum(1 for v in dias.values() if v == 1.0)
+    med = sum(1 for v in dias.values() if v == 0.5)
+    tot = sum(dias.values())
+    st.markdown(f"<div class='contador'>{texto}: <b>{_n(tot)} días · {_n(tot * HORAS_DIA)} horas</b>"
+                f"<span>{comp} {'día completo' if comp == 1 else 'días completos'} · "
+                f"{med} {'medio día' if med == 1 else 'medios días'}{extra}</span></div>", unsafe_allow_html=True)
+
+
+def _pintar_medios(prefijo: str, dias: dict):
+    medios = [d for d, v in dias.items() if v == 0.5]
+    if medios:
+        sel = ", ".join(f"div.st-key-{prefijo}_{d:%Y%m%d} button" for d in medios)
+        st.markdown(f"<style>{sel} {{ background-color:#F28C28 !important; border-color:#F28C28 !important; "
+                    f"color:white !important; }}</style>", unsafe_allow_html=True)
+
+
+def calendario_taller(prefijo: str, mes: str, bloqueado: bool) -> dict:
+    anio, m = map(int, mes.split("-"))
+    clave = f"{prefijo}_dias"
+    dias = dict(sorted(st.session_state[clave].items()))
+    _contador(f"Taller · {mes_txt(mes)}", dias)
+    _pintar_medios(prefijo, dias)
+    with st.container(key=f"cal_{prefijo}"):
+        for col, nom in zip(st.columns(7), DIAS_SEM):
+            col.markdown(f"<div class='cal-head'>{nom}</div>", unsafe_allow_html=True)
+        for semana in _cal.Calendar(firstweekday=0).monthdatescalendar(anio, m):
+            for col, dia in zip(st.columns(7), semana):
+                if dia.month != m:
+                    col.write("")
+                    continue
+                col.button(f"{dia:%d}", key=f"{prefijo}_{dia:%Y%m%d}", type="primary" if dia in dias else "secondary",
+                           on_click=_alternar, args=(clave, dia, 1.0), disabled=bloqueado, use_container_width=True)
+    if not bloqueado:
+        a, b, c = st.columns([1.2, 1.5, .8])
+        a.button("Lunes a sábado completo", key=f"{prefijo}_r1", on_click=_rellenar, args=(clave, anio, m, 1.0),
+                 use_container_width=True)
+        b.button("Lunes a viernes completo y sábado medio día", key=f"{prefijo}_r2", on_click=_rellenar,
+                 args=(clave, anio, m, 0.5), use_container_width=True)
+        c.button("Limpiar", key=f"{prefijo}_r3", on_click=_vaciar, args=(clave,), use_container_width=True)
+    return dias
+
+
+def _alternar_persona(clave: str, dia: date, tope: float):
+    aj = st.session_state[clave]
+    actual = min(tope, aj.get(dia, tope))
+    if actual == 1.0:
+        aj[dia] = 0.5
+    elif actual == 0.5:
+        aj[dia] = 0.0
+    else:
+        aj.pop(dia, None)
+
+
+def _restablecer(clave: str):
+    st.session_state[clave] = {}
+
+
+def dias_de_persona(ajustes: dict, dias_taller: dict) -> dict:
+    res = {}
+    for d, tope in dias_taller.items():
+        v = min(tope, ajustes.get(d, tope))
+        if v > 0:
+            res[d] = v
+    return res
+
+
+def calendario_persona(prefijo: str, mes: str, dias_taller: dict, bloqueado: bool) -> dict:
+    anio, m = map(int, mes.split("-"))
+    clave = f"{prefijo}_aj"
+    dias = dias_de_persona(st.session_state[clave], dias_taller)
+    no_trab = sum(dias_taller.values()) - sum(dias.values())
+    _contador("Trabajó", dias, f" · No trabajó: {_n(no_trab)} {'día' if no_trab == 1 else 'días'}")
+    _pintar_medios(prefijo, dias)
+    with st.container(key=f"cal_{prefijo}"):
+        for col, nom in zip(st.columns(7), DIAS_SEM):
+            col.markdown(f"<div class='cal-head'>{nom}</div>", unsafe_allow_html=True)
+        for semana in _cal.Calendar(firstweekday=0).monthdatescalendar(anio, m):
+            for col, dia in zip(st.columns(7), semana):
+                if dia.month != m:
+                    col.write("")
+                    continue
+                tope = dias_taller.get(dia)
+                col.button(f"{dia:%d}", key=f"{prefijo}_{dia:%Y%m%d}", type="primary" if dia in dias else "secondary",
+                           on_click=_alternar_persona, args=(clave, dia, tope), disabled=bloqueado or not tope,
+                           use_container_width=True)
+    if not bloqueado:
+        st.button("↺ Restablecer a los días del taller", key=f"{prefijo}_rst", on_click=_restablecer, args=(clave,))
+    return dias
+
+
+# ---------- formulario de persona ----------
+def _form_persona(pref: str, p: dict, personas_agencia: pd.DataFrame, todas: pd.DataFrame | None = None):
+    """Campos de una persona. Devuelve (datos, errores)."""
+    a, b = st.columns(2)
+    pn = a.text_input("Primer nombre *", value=p.get("primer_nombre", ""), key=pref + "pn").strip().title()
+    sn = b.text_input("Segundo nombre", value=p.get("segundo_nombre", ""), key=pref + "sn").strip().title()
+    a, b = st.columns(2)
+    pa = a.text_input("Primer apellido *", value=p.get("primer_apellido", ""), key=pref + "pa").strip().title()
+    sa = b.text_input("Segundo apellido *", value=p.get("segundo_apellido", ""), key=pref + "sa").strip().title()
+    a, b = st.columns(2)
+    ced = a.text_input("Cédula *", value=p.get("cedula", ""), max_chars=10, key=pref + "ced",
+                       placeholder="10 dígitos").strip()
+    cargo = b.selectbox("Cargo *", CARGOS, index=CARGOS.index(p["cargo"]) if p.get("cargo") in CARGOS else None,
+                        placeholder="Seleccione…", key=pref + "cargo")
+    correo = ""
+    if cargo in CARGOS_CON_CORREO:
+        correo = st.text_input("Correo corporativo *", value=p.get("correo", "") if "@" in p.get("correo", "") else "",
+                               key=pref + "mail", placeholder="nombre@concesionario.com").strip().lower()
+    ddms, cert, esp, ev = "No aplica", "No aplica", "", "No aplica"
+    if cargo == "Técnico":
+        sin = st.checkbox("No tiene código DDMS (técnico nuevo)", value=p.get("codigo_ddms") == SIN_DDMS,
+                          key=pref + "sinddms")
+        ddms = SIN_DDMS if sin else st.text_input(
+            "Código técnico DDMS *", value="" if p.get("codigo_ddms") in ("", SIN_DDMS, "No aplica")
+            else p.get("codigo_ddms", ""), key=pref + "ddms").strip().upper()
+        nivel_actual = "Experto" if str(p.get("certificacion", "")).startswith("Experto") else p.get("certificacion")
+        a, b = st.columns(2)
+        nivel = a.selectbox("Certificación *", NIVELES_CERTIFICACION,
+                            index=NIVELES_CERTIFICACION.index(nivel_actual) if nivel_actual in NIVELES_CERTIFICACION
+                            else None, placeholder="Seleccione…", key=pref + "cert")
+        ev_act = p.get("certificacion_ev") if p.get("certificacion_ev") in NIVELES_EV else None
+        ev = b.selectbox("Certificación EV *", NIVELES_EV, index=NIVELES_EV.index(ev_act) if ev_act else None,
+                         placeholder="Seleccione…", key=pref + "ev")
+        cert = nivel
+        if nivel == "Experto":
+            previas = [e.strip() for e in str(p.get("especialidades", "")).split(",") if e.strip() in ESPECIALIDADES_EXPERTO]
+            sel = st.multiselect("Especialidades Experto *", ESPECIALIDADES_EXPERTO, default=previas,
+                                 key=pref + "esp", placeholder="Seleccione una o varias…")
+            st.caption("Con las 3 especialidades se registra como Master.")
+            sel = [e for e in ESPECIALIDADES_EXPERTO if e in sel]
+            if len(sel) == 3:
+                cert, esp = "Master", ", ".join(ESPECIALIDADES_EXPERTO)
+            elif sel:
+                cert, esp = f"Experto ({', '.join(sel)})", ", ".join(sel)
+        elif nivel == "Master":
+            esp = ", ".join(ESPECIALIDADES_EXPERTO)
+    errores = []
+    if not pn or not pa or not sa:
+        errores.append("Complete primer nombre, primer apellido y segundo apellido.")
+    if not ced:
+        errores.append("Ingrese la cédula.")
+    elif not cedula_valida(ced):
+        errores.append("La cédula no es válida: revise que tenga 10 dígitos y esté bien escrita.")
+    else:
+        mismo = " ".join(x for x in [pn, sn, pa, sa] if x).upper()
+        base = todas if todas is not None else personas_agencia
+        otros = base[(base["cedula"] == ced) & (base["id"] != p.get("id", "")) & (base["estado"] != "Baja")]
+        en_agencia = otros[otros["codigo"] == p.get("codigo", "")]
+        ajenos = otros[otros.apply(nombre_de, axis=1).str.upper() != mismo] if not otros.empty else otros
+        if not ajenos.empty:      # la cédula pertenece a otra persona
+            r = ajenos.iloc[0]
+            errores.append(f"La cédula {ced} ya pertenece a {nombre_de(r)} ({r['codigo']}). Una cédula no puede "
+                           "repetirse entre personas distintas.")
+        elif not en_agencia.empty:
+            errores.append(f"{nombre_de(en_agencia.iloc[0])} ya está registrado en esta agencia.")
+    if not cargo:
+        errores.append("Seleccione el cargo.")
+    if cargo in CARGOS_CON_CORREO and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", correo):
+        errores.append("Ingrese un correo corporativo válido.")
+    if cargo == "Técnico":
+        if not ddms:
+            errores.append("Ingrese el código técnico DDMS o marque que no tiene.")
+        if not cert:
+            errores.append("Seleccione la certificación.")
+        elif cert == "Experto":
+            errores.append("Seleccione las especialidades Experto.")
+        if not ev:
+            errores.append("Seleccione la certificación EV (NA si no tiene).")
+    datos = {"primer_nombre": pn, "segundo_nombre": sn, "primer_apellido": pa, "segundo_apellido": sa,
+             "cedula": ced, "cargo": cargo or "", "correo": correo if cargo in CARGOS_CON_CORREO else "No aplica",
+             "codigo_ddms": ddms, "certificacion": cert or "", "especialidades": esp,
+             "certificacion_ev": ev or ""}
+    return datos, errores
+
+
+def _guardar_personas_agencia(codigo: str, df: pd.DataFrame, accion: str):
+    upsert_tabla("PER_Personas", {"codigo": codigo}, df, COLS_PER)
+    registrar(f"[Personal {codigo}] {accion}")
+    per_datos.clear()
+
+
+# ---------- pestaña: personal de la agencia ----------
+def per_tab_personal(datos, codigo: str):
+    todas = datos["personas"]
+    pers = todas[todas["codigo"] == codigo].copy()
+    activos = pers[pers["estado"] != "Baja"]
+    alert = alertas_personal(todas)
+    alert = alert[alert["codigo"] == codigo]
+    usuario = st.session_state.user["usuario"]
+
+    if st.session_state.get("per_aviso"):
+        st.success(st.session_state.pop("per_aviso"))
+    for a_ in alert["alerta"].unique():
+        quienes = ", ".join(nombre_de(activos[activos["id"] == i].iloc[0]) for i in alert[alert["alerta"] == a_]["id"]
+                            if not activos[activos["id"] == i].empty)
+        st.warning(f"⚠️ {a_}: {quienes}")
+
+    if activos.empty:
+        st.info("Esta agencia todavía no tiene personal registrado.")
+    else:
+        vista = activos.assign(Nombre=activos.apply(nombre_de, axis=1))
+        orden = {c: i for i, c in enumerate(CARGOS)}
+        vista = vista.sort_values(by=["cargo", "Nombre"], key=lambda s: s.map(orden) if s.name == "cargo" else s)
+        st.dataframe(vista[["Nombre", "cedula", "cargo", "correo", "codigo_ddms", "certificacion", "certificacion_ev"]]
+                     .replace("No aplica", "—"), hide_index=True, use_container_width=True,
+                     column_config={"cedula": "Cédula", "cargo": "Cargo", "correo": "Correo",
+                                    "codigo_ddms": "Código DDMS", "certificacion": "Certificación",
+                                    "certificacion_ev": "Certificación EV"})
+
+    accion = st.segmented_control("Acción", ["➕ Agregar persona", "✏️ Editar o dar de baja"],
+                                  default=None, key=f"per_acc_{codigo}", label_visibility="collapsed")
+    if accion == "➕ Agregar persona":
+        with st.container(key="pmf_per_nuevo"):
+            _titulo("➕", "Agregar persona", "Registre a todo el personal de posventa de la agencia.")
+            datos_p, errores = _form_persona(f"pern_{_slug(codigo)}_", {"codigo": codigo}, pers, todas)
+            mostrar = st.session_state.get("per_intento")
+            if mostrar:
+                for e in errores:
+                    st.error(e)
+            if st.button("Agregar", type="primary", key=f"per_add_{codigo}"):
+                if errores:
+                    st.session_state.per_intento = True
+                    st.rerun()
+                nuevo = {**datos_p, "id": "P" + datetime.now(ZONA).strftime("%y%m%d%H%M%S") + pysecrets.token_hex(2),
+                         "codigo": codigo, "estado": "Activo", "creado": ahora(), "actualizado": ahora(),
+                         "actualizado_por": usuario}
+                _guardar_personas_agencia(codigo, pd.concat([pers, pd.DataFrame([nuevo])], ignore_index=True),
+                                          f"Agregó a {nombre_de(nuevo)} ({nuevo['cargo']})")
+                _limpiar_estado(f"pern_{_slug(codigo)}_")
+                st.session_state.pop("per_intento", None)
+                st.session_state.pop(f"per_acc_{codigo}", None)
+                st.session_state.per_aviso = f"✅ Se agregó a {nombre_de(nuevo)}. Marque sus días en «Días laborados»."
+                st.rerun()
+
+    elif accion == "✏️ Editar o dar de baja" and not activos.empty:
+        etiquetas = {r["id"]: f"{nombre_de(r)} · {r['cargo']}" for _, r in activos.iterrows()}
+        pid = st.selectbox("Persona", list(etiquetas), index=None, format_func=etiquetas.get,
+                           placeholder="Escriba o elija el nombre…", key=f"per_sel_{codigo}")
+        if pid:
+            p = pers[pers["id"] == pid].iloc[0].to_dict()
+            pref = f"pere_{pid}_"
+            with st.container(key="pmf_per_editar"):
+                _titulo("✏️", nombre_de(p), f"Registrada el {p['creado'][:10]} · última actualización "
+                                            f"{p['actualizado']}")
+                datos_p, errores = _form_persona(pref, p, pers, todas)
+                for e in errores:
+                    st.error(e)
+                a, b, c = st.columns([1, 1, 1])
+                if a.button("💾 Guardar cambios", type="primary", disabled=bool(errores), key=pref + "g") and not errores:
+                    i = pers.index[pers["id"] == pid][0]
+                    for k, v in {**datos_p, "actualizado": ahora(), "actualizado_por": usuario}.items():
+                        pers.loc[i, k] = v
+                    _guardar_personas_agencia(codigo, pers, f"Editó a {nombre_de(datos_p)}")
+                    _limpiar_estado(pref)
+                    st.session_state.per_aviso = f"✅ Datos de {nombre_de(datos_p)} actualizados."
+                    st.rerun()
+                if b.button("🚪 Dar de baja", key=pref + "b", use_container_width=True):
+                    st.session_state[pref + "modo"] = "baja"
+                if c.button("🗑️ Eliminar (registro erróneo)", key=pref + "e", use_container_width=True):
+                    st.session_state[pref + "modo"] = "eliminar"
+                modo = st.session_state.get(pref + "modo")
+                if modo == "baja":
+                    st.info("La persona deja de aparecer desde la fecha de salida, pero se conserva en los meses "
+                            "que trabajó (no cambia el histórico de productividad).")
+                    x, y = st.columns(2)
+                    fecha = x.date_input("Fecha de salida", value=datetime.now(ZONA).date(), format="DD/MM/YYYY",
+                                         key=pref + "fb")
+                    motivo = y.selectbox("Motivo", MOTIVOS_BAJA, key=pref + "mb")
+                    if st.button("Confirmar baja", type="primary", key=pref + "cb"):
+                        i = pers.index[pers["id"] == pid][0]
+                        pers.loc[i, ["estado", "fecha_baja", "motivo_baja", "actualizado", "actualizado_por"]] = \
+                            ["Baja", fecha.isoformat(), motivo, ahora(), usuario]
+                        _guardar_personas_agencia(codigo, pers, f"Dio de baja a {nombre_de(p)} ({motivo}, {fecha})")
+                        _limpiar_estado(pref)
+                        st.session_state.per_aviso = f"🚪 {nombre_de(p)} quedó dado de baja desde el {fecha:%d/%m/%Y}."
+                        st.rerun()
+                elif modo == "eliminar":
+                    st.warning(f"Se borrará a {nombre_de(p)} y todos sus días registrados. Use esta opción solo si "
+                               "la persona se registró por error (duplicada, cédula equivocada…).")
+                    if st.button("Sí, eliminar definitivamente", type="primary", key=pref + "ce"):
+                        _guardar_personas_agencia(codigo, pers[pers["id"] != pid], f"Eliminó a {nombre_de(p)} (registro erróneo)")
+                        _limpiar_estado(pref)
+                        st.session_state.per_aviso = f"🗑️ Se eliminó el registro de {nombre_de(p)}."
+                        st.rerun()
+
+    bajas = pers[pers["estado"] == "Baja"]
+    if not bajas.empty:
+        with st.expander(f"Personal dado de baja ({len(bajas)})"):
+            for _, r in bajas.iterrows():
+                x, y = st.columns([4, 1])
+                x.markdown(f"**{nombre_de(r)}** · {r['cargo']} · salió el {r['fecha_baja']} ({r['motivo_baja']})")
+                if y.button("Reactivar", key=f"react_{r['id']}"):
+                    i = pers.index[pers["id"] == r["id"]][0]
+                    pers.loc[i, ["estado", "fecha_baja", "motivo_baja", "actualizado", "actualizado_por"]] = \
+                        ["Activo", "", "", ahora(), usuario]
+                    _guardar_personas_agencia(codigo, pers, f"Reactivó a {nombre_de(r)}")
+                    st.session_state.per_aviso = f"✅ {nombre_de(r)} está activo nuevamente."
+                    st.rerun()
+
+
+# ---------- pestaña: días laborados ----------
+def personas_del_mes(pers: pd.DataFrame, mes: str) -> pd.DataFrame:
+    """Personas que pudieron trabajar en el mes: activas, o dadas de baja después del inicio del mes."""
+    inicio = f"{mes}-01"
+    return pers[(pers["estado"] != "Baja") | (pers["fecha_baja"] >= inicio)]
+
+
+def per_tab_dias(datos, codigo: str):
+    meses = meses_disponibles()
+    es_admin = st.session_state.user["rol"] == "Administrador"
+    mes = st.pills("Mes", meses, default=meses[0], format_func=mes_txt, key=f"per_mes_{codigo}") or meses[0]
+    editable = es_admin or mes_editable(datos, codigo, mes)
+    if mes == mes_actual():
+        st.markdown('<span class="estado-mes abierto">🔓 Mes en curso · puede editar</span>', unsafe_allow_html=True)
+    elif mes_editable(datos, codigo, mes):
+        st.markdown('<span class="estado-mes abierto">🔓 Mes reabierto por un administrador</span>',
+                    unsafe_allow_html=True)
+    elif es_admin:
+        st.markdown('<span class="estado-mes cerrado">🔒 Mes cerrado · como administrador puede corregirlo</span>',
+                    unsafe_allow_html=True)
+    else:
+        st.markdown('<span class="estado-mes cerrado">🔒 Mes cerrado · solo lectura. Si necesita corregirlo, '
+                    'pida a un administrador que lo reabra.</span>', unsafe_allow_html=True)
+
+    pers = personas_del_mes(datos["personas"][datos["personas"]["codigo"] == codigo], mes)
+    reg = datos["dias"][(datos["dias"]["codigo"] == codigo) & (datos["dias"]["mes"] == mes)]
+    guardado = {r["persona_id"]: _a_dias(r["completos"], r["medios"], mes) for _, r in reg.iterrows()}
+    if not editable:                       # en meses cerrados solo se muestra lo que se registró
+        pers = pers[pers["id"].isin(guardado)]
+    prefijo = f"d_{_slug(codigo)}_{mes.replace('-', '')}"
+    if f"{prefijo}_cargado" not in st.session_state:          # carga lo guardado una sola vez
+        st.session_state[f"{prefijo}_dias"] = dict(guardado.get(TALLER, {}))
+        taller = guardado.get(TALLER, {})
+        for _, p in pers.iterrows():
+            pp = f"{prefijo}_{_slug(p['id'])}"
+            if p["id"] in guardado:
+                st.session_state[f"{pp}_aj"] = {d: guardado[p["id"]].get(d, 0.0) for d, v in taller.items()
+                                                if guardado[p["id"]].get(d, 0.0) < v}
+            else:
+                st.session_state[f"{pp}_aj"] = {}
+        st.session_state[f"{prefijo}_cargado"] = True
+    if reg.empty:
+        st.info(f"Aún no se han registrado los días de {mes_txt(mes)}.")
+    else:
+        ult = reg.sort_values("actualizado").iloc[-1]
+        st.caption(f"Última actualización: {ult['actualizado']} por {ult['actualizado_por']}")
+
+    st.markdown("#### 1 · Días que trabajó el taller")
+    if editable:
+        st.caption("Toque un día para marcarlo: 1 toque = día completo (azul), 2 toques = medio día (naranja), "
+                   "3 toques = no trabajó. O use las opciones rápidas.")
+    dias_taller = calendario_taller(prefijo, mes, not editable)
+
+    st.markdown(f"#### 2 · Días trabajados por persona ({len(pers)})")
+    if editable:
+        st.caption("Cada persona viene con los días del taller. Toque los días que NO trabajó: "
+                   "1 toque = medio día · 2 toques = no trabajó · 3 toques = vuelve a día completo.")
+    if not dias_taller:
+        st.info("Primero marque los días del taller.")
+    resultado = {}
+    orden = {c: i for i, c in enumerate(CARGOS)}
+    pers = pers.assign(_o=pers["cargo"].map(orden).fillna(99)).sort_values(["_o", "primer_apellido"])
+    for _, p in pers.iterrows():
+        pp = f"{prefijo}_{_slug(p['id'])}"
+        st.session_state.setdefault(f"{pp}_aj", {})
+        dias_p = dias_de_persona(st.session_state[f"{pp}_aj"], dias_taller)
+        no_trab = sum(dias_taller.values()) - sum(dias_p.values())
+        baja = f" · 🚪 baja {p['fecha_baja']}" if p["estado"] == "Baja" else ""
+        resumen = f"{_n(sum(dias_p.values()))} días" + (f" · no trabajó {_n(no_trab)}" if no_trab else "")
+        with st.expander(f"👤 {nombre_de(p)} · {p['cargo']}{baja} — {resumen}"):
+            if dias_taller:
+                resultado[p["id"]] = calendario_persona(pp, mes, dias_taller, not editable)
+        resultado.setdefault(p["id"], dias_p)
+
+    if editable:
+        faltan = not dias_taller
+        if st.button(f"💾 Guardar días de {mes_txt(mes)}", type="primary", disabled=faltan, key=f"{prefijo}_guardar"):
+            usuario = st.session_state.user["usuario"]
+            filas = [{"codigo": codigo, "mes": mes, "persona_id": TALLER, "completos": _de_dias(dias_taller)[0],
+                      "medios": _de_dias(dias_taller)[1], "actualizado": ahora(), "actualizado_por": usuario}]
+            for pid, d in resultado.items():
+                c_, m_ = _de_dias(d)
+                filas.append({"codigo": codigo, "mes": mes, "persona_id": pid, "completos": c_, "medios": m_,
+                              "actualizado": ahora(), "actualizado_por": usuario})
+            with st.spinner("Guardando…"):
+                upsert_tabla("PER_Dias", {"codigo": codigo, "mes": mes}, pd.DataFrame(filas), COLS_DIAS)
+                registrar(f"[Personal {codigo}] Guardó días de {mes_txt(mes)} "
+                          f"(taller {_n(sum(dias_taller.values()))} días, {len(resultado)} personas)")
+                per_datos.clear()
+            st.session_state.per_aviso_d = f"✅ Días de {mes_txt(mes)} guardados."
+            st.rerun()
+    if st.session_state.get("per_aviso_d"):
+        st.success(st.session_state.pop("per_aviso_d"))
+
+
+# ---------- administrador: resumen, aperturas e importación ----------
+def per_resumen(datos):
+    ag = cargar_agencias()
+    pers, dias = datos["personas"], datos["dias"]
+    mes = mes_actual()
+    act = pers[pers["estado"] != "Baja"]
+    filas = []
+    for _, a in ag.iterrows():
+        p = act[act["codigo"] == a["codigo_form"]]
+        reg = dias[(dias["codigo"] == a["codigo_form"]) & (dias["mes"] == mes)]
+        filas.append({"Código": a["codigo_form"], "Agencia": a["agencia"], "Área": a["area"], "Grupo": a["grupo"],
+                      "Personal activo": len(p), "Técnicos": int((p["cargo"] == "Técnico").sum()),
+                      "Jefe de taller": "✅" if (p["cargo"] == "Jefe de taller").any() else "❌",
+                      f"Días {mes_txt(mes)}": "✅ Registrado" if not reg.empty else "⏳ Pendiente",
+                      "Actualizado": reg["actualizado"].max() if not reg.empty else ""})
+    tabla = pd.DataFrame(filas)
+    pend = int((tabla[f"Días {mes_txt(mes)}"] != "✅ Registrado").sum())
+    st.markdown(f'<div class="per-kpis"><div class="per-kpi"><small>Agencias</small><b>{len(tabla)}</b></div>'
+                f'<div class="per-kpi"><small>Personal activo</small><b>{len(act)}</b></div>'
+                f'<div class="per-kpi"><small>Técnicos</small><b>{int((act["cargo"] == "Técnico").sum())}</b></div>'
+                f'<div class="per-kpi"><small>Pendientes de {mes_txt(mes)}</small><b>{pend}</b></div></div>',
+                unsafe_allow_html=True)
+    filtro = st.segmented_control("Área", ["Todas", "Mecánica", "Colisiones"], default="Todas", key="per_res_area")
+    if filtro and filtro != "Todas":
+        tabla = tabla[tabla["Área"] == filtro]
+    st.dataframe(tabla, hide_index=True, use_container_width=True)
+
+    al = alertas_personal(pers)
+    if not al.empty:
+        with st.expander(f"⚠️ Alertas de datos ({al['id'].nunique()} personas)"):
+            nombres = {r["id"]: nombre_de(r) for _, r in pers.iterrows()}
+            st.dataframe(al.assign(Persona=al["id"].map(nombres))[["codigo", "Persona", "alerta"]]
+                         .rename(columns={"codigo": "Agencia", "alerta": "Alerta"}), hide_index=True,
+                         use_container_width=True)
+
+    st.markdown("#### 🔓 Reabrir un mes cerrado")
+    st.caption("Los jefes de taller solo editan el mes en curso. Reabra un mes anterior para una agencia cuando "
+               "necesite que lo corrijan; ciérrelo cuando terminen.")
+    a, b, c = st.columns([2, 1.2, 1])
+    cod = a.selectbox("Agencia", ag["codigo_form"].tolist(), index=None,
+                      format_func=lambda x: ag.set_index("codigo_form").loc[x, "etiqueta"],
+                      placeholder="Seleccione…", key="ap_cod")
+    pasados = [m for m in meses_disponibles() if m != mes]
+    m_sel = b.selectbox("Mes", pasados, index=0 if pasados else None, format_func=mes_txt, key="ap_mes")
+    ap = datos["aperturas"]
+    if cod and m_sel:
+        abierto = mes_editable(datos, cod, m_sel)
+        with c:
+            st.write("")
+            if st.button("🔒 Cerrar mes" if abierto else "🔓 Reabrir mes", type="primary", use_container_width=True):
+                fila = pd.DataFrame([{"codigo": cod, "mes": m_sel, "estado": "Cerrado" if abierto else "Abierto",
+                                      "por": st.session_state.user["usuario"], "fecha": ahora()}])
+                upsert_tabla("PER_Aperturas", {"codigo": cod, "mes": m_sel}, fila, COLS_APERT)
+                registrar(f"[Personal {cod}] {'Cerró' if abierto else 'Reabrió'} {mes_txt(m_sel)}")
+                per_datos.clear()
+                st.rerun()
+    abiertos = ap[ap["estado"] == "Abierto"]
+    if not abiertos.empty:
+        st.markdown("**Meses reabiertos actualmente:** " + ", ".join(
+            f"{r['codigo']} · {mes_txt(r['mes'])}" for _, r in abiertos.iterrows()))
+
+    st.download_button("⬇️ Descargar personal y días (Excel)", excel_personal(datos), file_name=
+                       f"Personal_red_KIA_{datetime.now(ZONA):%Y%m%d}.xlsx", use_container_width=False)
+
+
+def excel_personal(datos) -> bytes:
+    ag = cargar_agencias().set_index("codigo_form")
+    pers = datos["personas"].copy()
+    pers.insert(2, "agencia", pers["codigo"].map(ag["agencia"]))
+    pers.insert(3, "nombre_completo", pers.apply(nombre_de, axis=1))
+    nombres = dict(zip(pers["id"], pers["nombre_completo"]))
+    d = datos["dias"].copy()
+    det = []
+    for _, r in d.iterrows():
+        dd = _a_dias(r["completos"], r["medios"], r["mes"])
+        det.append({"codigo": r["codigo"], "agencia": ag["agencia"].get(r["codigo"], ""), "mes": r["mes"],
+                    "persona": "TALLER" if r["persona_id"] == TALLER else nombres.get(r["persona_id"], r["persona_id"]),
+                    "dias": sum(dd.values()), "horas": sum(dd.values()) * HORAS_DIA,
+                    "dias_completos": sum(1 for v in dd.values() if v == 1), "medios_dias":
+                        sum(1 for v in dd.values() if v == .5), "fechas_completas": r["completos"],
+                    "fechas_medio_dia": r["medios"], "actualizado": r["actualizado"]})
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        pers.drop(columns=["id"]).to_excel(w, sheet_name="Personal", index=False)
+        pd.DataFrame(det).to_excel(w, sheet_name="Días por mes", index=False)
+    return buf.getvalue()
+
+
+def importar_formulario(archivo):
+    """Convierte el Excel de respuestas del formulario en personas y días (último envío de cada agencia)."""
+    resp = pd.read_excel(archivo, sheet_name="Respuestas taller", dtype=str).fillna("")
+    per = pd.read_excel(archivo, sheet_name="Personal", dtype=str).fillna("")
+    ult = resp.sort_values("fecha_envio").groupby("codigo").tail(1)
+    per = per[per["envio_id"].isin(ult["envio_id"])].reset_index(drop=True)
+    personas, dias = [], []
+
+    def fechas(txt, mes):
+        return ",".join(str(int(x.strip()[:2])) for x in str(txt).split(",") if x.strip()[:2].isdigit())
+
+    meses = {"octubre": "2026-10", "noviembre": "2026-11"}
+    for _, r in ult.iterrows():
+        for nom, mes in meses.items():
+            dias.append({"codigo": r["codigo"], "mes": mes, "persona_id": TALLER,
+                         "completos": fechas(r.get(f"fechas_completas_{nom}", ""), mes),
+                         "medios": fechas(r.get(f"fechas_medio_dia_{nom}", ""), mes),
+                         "actualizado": str(r["fecha_envio"])[:16], "actualizado_por": "Formulario"})
+    for i, r in per.iterrows():
+        pid = f"F{i + 1:04d}"
+        ddms = r.get("codigo_tecnico_ddms", "") or r.get("codigo_tecnico", "")
+        cert = r.get("certificacion", "")
+        personas.append({"id": pid, "codigo": r["codigo"], "primer_nombre": r["primer_nombre"],
+                         "segundo_nombre": r["segundo_nombre"], "primer_apellido": r["primer_apellido"],
+                         "segundo_apellido": r["segundo_apellido"], "cedula": r["cedula"].strip(), "cargo": r["cargo"],
+                         "correo": r.get("correo_corporativo", "") or "No aplica",
+                         "codigo_ddms": ddms if r["cargo"] == "Técnico" else "No aplica",
+                         "certificacion": cert, "especialidades": r.get("especialidades_experto", ""),
+                         "certificacion_ev": (r.get("certificacion_ev", "") or "NA") if r["cargo"] == "Técnico"
+                         else "No aplica", "estado": "Activo", "fecha_baja": "", "motivo_baja": "",
+                         "creado": str(r["fecha_envio"])[:16], "actualizado": str(r["fecha_envio"])[:16],
+                         "actualizado_por": "Formulario"})
+        for nom, mes in meses.items():
+            dias.append({"codigo": r["codigo"], "mes": mes, "persona_id": pid,
+                         "completos": fechas(r.get(f"fechas_completas_{nom}", ""), mes),
+                         "medios": fechas(r.get(f"fechas_medio_dia_{nom}", ""), mes),
+                         "actualizado": str(r["fecha_envio"])[:16], "actualizado_por": "Formulario"})
+    personas = pd.DataFrame(personas, columns=COLS_PER)
+    personas["cedula"] = resolver_cedulas(personas)
+    return personas, pd.DataFrame(dias, columns=COLS_DIAS), ult
+
+
+# Dueño confirmado de cédulas que aparecen con dos nombres en el formulario (por apellido)
+DUENOS_CEDULA = {"1310956428": "MONTALVAN"}
+
+
+def resolver_cedulas(personas: pd.DataFrame) -> pd.Series:
+    """Deja vacía la cédula cuando no se sabe a quién pertenece, para que el jefe de taller la complete:
+    - misma cédula con nombres distintos (salvo el dueño confirmado),
+    - la misma persona registrada dos veces en la agencia con cédulas distintas."""
+    ced = personas["cedula"].copy()
+    nombre = personas.apply(nombre_de, axis=1).map(_sin_tildes)
+    for c, idx in personas.groupby("cedula").groups.items():
+        if c and nombre[idx].nunique() > 1:
+            dueno = DUENOS_CEDULA.get(c)
+            for i in idx:
+                if not dueno or dueno not in nombre[i]:
+                    ced[i] = ""
+    for _, idx in personas.groupby([personas["codigo"], nombre]).groups.items():
+        if len(idx) > 1 and personas.loc[idx, "cedula"].nunique() > 1:
+            ced[list(idx)] = ""
+    return ced
+
+
+def per_importar(datos):
+    st.caption("Carga el personal y los días de octubre y noviembre desde el Excel de respuestas del formulario "
+               "(se toma el último envío de cada agencia). Reemplaza todo lo registrado en este módulo.")
+    archivo = st.file_uploader("Excel del formulario (Registro_Metricas_….xlsx)", type=["xlsx"], key="per_imp")
+    if not archivo:
+        return
+    try:
+        personas, dias, ult = importar_formulario(archivo)
+    except Exception as e:
+        st.error(f"No se pudo leer el archivo: {e}")
+        return
+    ag = cargar_agencias()
+    faltan = sorted(set(ag["codigo_form"]) - set(ult["codigo"]))
+    a, b, c = st.columns(3)
+    a.metric("Agencias", len(ult))
+    b.metric("Personas", len(personas))
+    c.metric("Técnicos", int((personas["cargo"] == "Técnico").sum()))
+    if faltan:
+        st.warning("Sin respuesta en el formulario: " + ", ".join(
+            ag.set_index("codigo_form").loc[faltan, "etiqueta"]))
+    al = alertas_personal(personas)
+    if not al.empty:
+        st.warning(f"⚠️ {al['id'].nunique()} personas con alertas de datos (se cargan igual y se marcan para "
+                   "corregirlas en el sistema).")
+    if not datos["personas"].empty:
+        st.error(f"Ya hay {len(datos['personas'])} personas registradas en el módulo: se reemplazarán.")
+    ok = st.checkbox("Confirmo que quiero cargar esta información", key="per_imp_ok")
+    if st.button("📥 Importar", type="primary", disabled=not ok):
+        with st.spinner("Importando…"):
+            guardar_tabla("PER_Personas", personas)
+            guardar_tabla("PER_Dias", dias)
+            registrar(f"[Personal] Importó el formulario: {len(personas)} personas de {len(ult)} agencias")
+            per_datos.clear()
+        st.success("✅ Personal importado.")
+        st.rerun()
+
+
+# ---------- página ----------
+def pagina_personal():
+    encabezado("🧑‍🔧 Personal")
+    st.markdown(CSS_FORM + CSS_PERSONAL, unsafe_allow_html=True)
+    u = st.session_state.user
+    es_admin = u["rol"] == "Administrador"
+    datos = per_datos()
+    ag = cargar_agencias().set_index("codigo_form")
+    mias = agencias_de_usuario(u)
+
+    if es_admin:
+        t_ag, t_res, t_imp = st.tabs(["🏢 Por agencia", "📊 Resumen de la red", "📥 Importar del formulario"])
+        with t_res:
+            per_resumen(datos)
+        with t_imp:
+            per_importar(datos)
+        contenedor = t_ag
+    else:
+        contenedor = st.container()
+    with contenedor:
+        if not mias:
+            st.warning("Su usuario no tiene agencias asignadas. Pida a un administrador que se las asigne.")
+            return
+        if len(mias) == 1:
+            codigo = mias[0]
+        else:
+            codigo = st.selectbox("Agencia", mias, format_func=lambda c: ag.loc[c, "etiqueta"],
+                                  index=None if es_admin else 0, placeholder="Escriba el código, nombre o ciudad…",
+                                  key="per_agencia")
+        if not codigo:
+            return
+        a = ag.loc[codigo]
+        pers = datos["personas"][(datos["personas"]["codigo"] == codigo) & (datos["personas"]["estado"] != "Baja")]
+        reg = datos["dias"][(datos["dias"]["codigo"] == codigo) & (datos["dias"]["mes"] == mes_actual())]
+        st.markdown(f'<div class="per-head"><h3>{a["agencia"]}</h3><span>{codigo} · {a["area"]} · {a["ciudad"]} · '
+                    f'Grupo {a["grupo"]}</span></div>'
+                    f'<div class="per-kpis"><div class="per-kpi"><small>Personal activo</small><b>{len(pers)}</b></div>'
+                    f'<div class="per-kpi"><small>Técnicos</small><b>{int((pers["cargo"] == "Técnico").sum())}</b></div>'
+                    f'<div class="per-kpi"><small>Días de {mes_txt(mes_actual())}</small>'
+                    f'<b>{"✅ Registrados" if not reg.empty else "⏳ Pendientes"}</b></div></div>',
+                    unsafe_allow_html=True)
+        t1, t2 = st.tabs(["👤 Personal", "📅 Días laborados"])
+        with t1:
+            per_tab_personal(datos, codigo)
+        with t2:
+            per_tab_dias(datos, codigo)
+
+
 MODULOS = [
     {"id": "productividad", "nombre": "Productividad", "icono": "📈", "funcion": pagina_productividad,
      "desc": "Indicadores de productividad de talleres y técnicos.", "roles": ["Administrador", "Jefe de taller"]},
     {"id": "planes", "nombre": "Planes de mantenimiento", "icono": "🔧", "funcion": pagina_planes,
      "desc": "Revisar planes por modelo, editar recetas y precios, descargar archivos para el ERP.",
      "roles": ["Administrador", "Jefe de taller"]},
+    {"id": "personal", "nombre": "Personal", "icono": "🧑‍🔧", "funcion": pagina_personal,
+     "desc": "Personal de cada agencia y días laborados por mes.", "roles": ["Administrador", "Jefe de taller"]},
     {"id": "usuarios", "nombre": "Usuarios", "icono": "👥", "funcion": pagina_usuarios,
      "desc": "Crear, activar o desactivar usuarios y restablecer contraseñas.", "roles": ["Administrador"]},
     {"id": "cuenta", "nombre": "Mi cuenta", "icono": "🔑", "funcion": pagina_mi_cuenta,
