@@ -1854,11 +1854,140 @@ def formulario_plan(datos, modo: str, plan: str | None = None, origen: str | Non
             st.rerun()
 
 
+def pm_maestro(datos):
+    """Maestro de partes con formulario: buscar, editar, agregar o eliminar un repuesto."""
+    st.markdown(CSS_FORM, unsafe_allow_html=True)
+    if st.session_state.get("pm_aviso_m"):
+        st.success(st.session_state.pop("pm_aviso_m"))
+    partes = datos["partes"].copy()
+    rec = datos["recetas"]
+    desc_plan = dict(zip(datos["planes"]["codigo_plan"], datos["planes"]["descripcion"]))
+    modo = st.segmented_control("Acción", ["✏️ Editar un repuesto", "➕ Agregar repuesto nuevo"],
+                                default="✏️ Editar un repuesto", key="pmm_modo", label_visibility="collapsed")
+    nuevo = modo == "➕ Agregar repuesto nuevo"
+    fila = {}
+    if not nuevo:
+        etiquetas = {c: f"{c} · {d}" for c, d in zip(partes["codigo"], partes["descripcion"])}
+        cod = st.selectbox("Buscar repuesto", list(etiquetas), index=None, format_func=etiquetas.get,
+                           placeholder="Escriba el código o la descripción…", key="pmm_buscar")
+        if not cod:
+            st.caption(f"{len(partes)} repuestos en el maestro. Busque uno para ver y editar sus datos.")
+        else:
+            fila = partes[partes["codigo"] == cod].iloc[0].to_dict()
+
+    if nuevo or fila:
+        k = "pmm_" + ("nuevo" if nuevo else fila["codigo"]) + "_"
+        with st.container(key="pmf_m"):
+            _titulo("📦", "Nuevo repuesto" if nuevo else fila["descripcion"],
+                    "El catálogo se toma solo de la letra del prefijo del código (K_ → K)." if nuevo else
+                    "Los cambios se aplican a todos los planes que usan este repuesto.")
+            a, b = st.columns([1.2, 1], gap="medium")
+            if nuevo:
+                codigo = a.text_input("Código *", key=k + "cod", placeholder="Ej. K_263002Y500").strip()
+                codigo = codigo[:1].upper() + codigo[1:]
+            else:
+                codigo = fila["codigo"]
+                a.text_input("Código", value=codigo, disabled=True, key=k + "cod_ro")
+            cat = codigo.split("_")[0].upper() if "_" in codigo else ""
+            b.text_input("Catálogo (automático)", value=cat, disabled=True, key=k + f"cat_{cat}")
+            descripcion = st.text_input("Descripción *", value=fila.get("descripcion", ""), key=k + "desc",
+                                        placeholder="Ej. FILTRO DE ACEITE").strip().upper()
+            nombre_sap = st.text_input("Nombre SAP", value=fila.get("nombre_sap", ""), key=k + "sap",
+                                       placeholder="Ej. FILTRO ACEITE").strip().upper()
+            a, b, c = st.columns(3, gap="medium")
+            pvp = a.number_input("PVP ($) *", min_value=0.0, step=0.01, format="%.2f",
+                                 value=float(fila.get("pvp", 0) or 0), key=k + "pvp")
+            pvc = b.number_input("PVC ($) *", min_value=0.0, step=0.01, format="%.2f",
+                                 value=float(fila.get("pvc", 0) or 0), key=k + "pvc")
+            with c:
+                dif = (pvp - pvc) / pvp * 100 if pvp else 0
+                st.markdown(f'<div class="pmf-kpi"><small>Diferencia PVP vs PVC</small>'
+                            f'<b>{dinero(pvp - pvc)} · {dif:.1f} %</b></div>'.replace(f"{dif:.1f}", f"{dif:.1f}".replace(".", ","))
+                            if pvp else '<div class="pmf-kpi"><small>Diferencia PVP vs PVC</small><b>—</b></div>',
+                            unsafe_allow_html=True)
+
+            usos = sorted(rec.loc[rec["item"] == codigo, "codigo_plan"].unique()) if codigo else []
+            if not nuevo:
+                if usos:
+                    with st.expander(f"Se usa en {len(usos)} {'plan' if len(usos) == 1 else 'planes'}"):
+                        st.markdown("\n".join(f"- {desc_plan.get(p, p)} · `{p}`" for p in usos))
+                else:
+                    st.caption("Este repuesto no se usa en ningún plan.")
+
+            errores, avisos = [], []
+            if nuevo:
+                if not codigo:
+                    errores.append("Escriba el código.")
+                elif not re.match(r"^[A-Za-z]_\S+$", codigo):
+                    errores.append("El código debe empezar con la letra del catálogo y un guion bajo (ej. K_…).")
+                elif codigo.upper() in {c.upper() for c in partes["codigo"]}:
+                    errores.append(f"El código {codigo} ya existe en el maestro: búsquelo en «Editar un repuesto».")
+            if not descripcion:
+                errores.append("Escriba la descripción.")
+            if pvp <= 0:
+                errores.append("Escriba el PVP.")
+            if pvc > pvp:
+                errores.append("El PVC no puede ser mayor que el PVP.")
+            elif pvp and pvc == pvp:
+                avisos.append("El PVC es igual al PVP: revise si es correcto.")
+            elif pvp and pvc == 0:
+                avisos.append("El PVC está en 0.")
+            if not nombre_sap:
+                avisos.append("No tiene nombre SAP.")
+            for e in errores:
+                st.error(e)
+            for w in avisos:
+                st.warning(w)
+
+            a, b, _ = st.columns([1, 1, 2])
+            if a.button("💾 Agregar repuesto" if nuevo else "💾 Guardar cambios", type="primary",
+                        disabled=bool(errores), use_container_width=True, key=k + "guardar") and not errores:
+                datos_fila = {"codigo": codigo, "catalogo": cat, "descripcion": descripcion, "pvp": round(pvp, 2),
+                              "pvc": round(pvc, 2), "nombre_sap": nombre_sap}
+                if nuevo:
+                    partes = pd.concat([partes, pd.DataFrame([datos_fila])], ignore_index=True)
+                    accion = f"Agregó el repuesto {codigo} ({descripcion}) · PVP {pvp:.2f} · PVC {pvc:.2f}"
+                else:
+                    i = partes.index[partes["codigo"] == codigo][0]
+                    cambios = [f"{c.upper() if c in ('pvp', 'pvc') else c}: {partes.loc[i, c]} → {v}"
+                               for c, v in datos_fila.items() if str(partes.loc[i, c]) != str(v)]
+                    for c, v in datos_fila.items():
+                        partes.loc[i, c] = v
+                    accion = f"Editó el repuesto {codigo}: " + ("; ".join(cambios) or "sin cambios")
+                pm_guardar("PM_Partes", partes[COLS_PARTES], accion)
+                _limpiar_estado("pmm_")
+                st.session_state.pm_aviso_m = f"✅ Repuesto {codigo} {'agregado' if nuevo else 'actualizado'}."
+                st.rerun()
+            if not nuevo:
+                if b.button("🗑️ Eliminar", disabled=bool(usos), use_container_width=True, key=k + "eliminar",
+                            help="Solo se puede eliminar si ningún plan lo usa." if usos else None):
+                    st.session_state[k + "confirmar"] = True
+                if st.session_state.get(k + "confirmar"):
+                    st.warning(f"¿Seguro que desea eliminar {codigo} del maestro?")
+                    x, y, _ = st.columns([1, 1, 2])
+                    if x.button("Sí, eliminar", type="primary", key=k + "si"):
+                        pm_guardar("PM_Partes", partes[partes["codigo"] != codigo][COLS_PARTES],
+                                   f"Eliminó el repuesto {codigo} ({fila['descripcion']})")
+                        _limpiar_estado("pmm_")
+                        st.session_state.pm_aviso_m = f"🗑️ Repuesto {codigo} eliminado."
+                        st.rerun()
+                    if y.button("Cancelar", key=k + "no"):
+                        st.session_state[k + "confirmar"] = False
+                        st.rerun()
+
+    with st.expander("📋 Ver todo el maestro"):
+        st.dataframe(partes, hide_index=True, use_container_width=True, column_config={
+            "codigo": "Código", "catalogo": "Catálogo", "descripcion": "Descripción", "nombre_sap": "Nombre SAP",
+            "pvp": st.column_config.NumberColumn("PVP", format="$ %.2f"),
+            "pvc": st.column_config.NumberColumn("PVC", format="$ %.2f")})
+
+
+
 def pm_editar(datos):
     if st.session_state.get("pm_aviso"):
         st.success(st.session_state.pop("pm_aviso"))
     es_admin = st.session_state.user["rol"] == "Administrador"
-    nombres = ["✏️ Editar plan", "➕ Crear plan"] + (["💲 Precios", "⚙️ Parámetros", "🕘 Historial"] if es_admin else [])
+    nombres = ["✏️ Editar plan", "➕ Crear plan"] + (["📦 Maestro de partes", "⚙️ Parámetros", "🕘 Historial"] if es_admin else [])
     sub = st.tabs(nombres)
     planes = datos["planes"]
     etiqueta = lambda c: f"{planes.set_index('codigo_plan').loc[c, 'descripcion']} · {c}"
@@ -1879,21 +2008,7 @@ def pm_editar(datos):
     if not es_admin:
         return
     with sub[2]:
-        st.caption("Edite precios o agregue repuestos al final de la tabla. Los cambios se aplican a todos los planes.")
-        ed = st.data_editor(datos["partes"], num_rows="dynamic", hide_index=True, use_container_width=True,
-                            key="ed_partes", column_config={
-                                "pvp": st.column_config.NumberColumn("PVP", format="%.2f", min_value=0),
-                                "pvc": st.column_config.NumberColumn("PVC", format="%.2f", min_value=0)})
-        if st.button("💾 Guardar precios", type="primary"):
-            ed = ed[ed["codigo"].astype(str).str.strip() != ""]
-            if ed["codigo"].duplicated().any():
-                st.error("Hay códigos repetidos: " + ", ".join(ed.loc[ed["codigo"].duplicated(), "codigo"]))
-            elif (ed["pvc"] > ed["pvp"]).any():
-                st.error("Hay repuestos con PVC mayor que PVP: " + ", ".join(ed.loc[ed["pvc"] > ed["pvp"], "codigo"]))
-            else:
-                pm_guardar("PM_Partes", ed, "Editó precios de repuestos")
-                st.success("Precios guardados.")
-                st.rerun()
+        pm_maestro(datos)
     with sub[3]:
         with st.form("param"):
             a, b = st.columns(2)
